@@ -1,0 +1,19 @@
+.cursor/rules/commit-on-main.mdc
+  s_9ca1ba242caa87::t_24199ff8f899fe 8,12
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "19a6c80f90a1f4c594aeee88a9e33c0c500f5c11",
+  "prompts": {},
+  "sessions": {
+    "s_9ca1ba242caa87": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_9ca1ba242caa87",
+        "model": "unknown"
+      },
+      "human_author": "AbnerSun <sunyujiejohn@sina.com>"
+    }
+  }
+}
