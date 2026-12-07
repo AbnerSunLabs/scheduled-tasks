@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterable, Sequence
 from datetime import UTC, date, datetime
@@ -698,6 +699,37 @@ def upsert_fund_nav_daily(
     return len(values)
 
 
+# 比较一期持仓有没有变时逐行对照的列
+_HOLDING_FIELDS = (
+    "holding_rank",
+    "security_code",
+    "security_name",
+    "weight_pct",
+    "precise_weight",
+    "industry_name",
+    "source",
+)
+# 经 Supabase 的连接池读回来时，浮点数只保留 15 位有效数字：同一个数入库前和读回来差在第 16 位上。
+# 所以浮点列按数值比（差到小数点后十来位才算不同），别的列原样比
+_FLOAT_RELATIVE_TOLERANCE = 1e-12
+
+
+def _same_holdings(stored: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> bool:
+    if len(stored) != len(incoming):
+        return False
+    for have, want in zip(stored, incoming, strict=False):
+        for field in _HOLDING_FIELDS:
+            left, right = have[field], want[field]
+            if isinstance(left, float) or isinstance(right, float):
+                if left is None or right is None:
+                    return False
+                if not math.isclose(left, right, rel_tol=_FLOAT_RELATIVE_TOLERANCE):
+                    return False
+            elif left != right:
+                return False
+    return True
+
+
 def replace_index_top_holdings(
     conn: Connection[dict[str, Any]],
     index_code: str,
@@ -708,9 +740,23 @@ def replace_index_top_holdings(
 
     删和写在同一个事务里，提交、回滚由调用方做。网站按「最新一个数据日取十行」来读，
     只写进去一部分的话会把前一天的行带出来，所以这一批要么全在、要么全不在。
+    库里这一期和要写的逐行相同就不动它，返回 0：闹钟每一档重试都会把官网手上这一期再写一遍，
+    内容没变就不删了重写，「首次写入时间」不会被刷新。返回值是这次新写进去的行数。
     """
     values = list(rows)
     with conn.cursor() as cur:
+        cur.execute(
+            """
+            select holding_rank, security_code, security_name, weight_pct, precise_weight,
+                   industry_name, source
+            from public.index_top_holdings
+            where index_code = %s and as_of_date = %s
+            order by holding_rank
+            """,
+            (index_code, as_of_date),
+        )
+        if _same_holdings(cur.fetchall(), values):
+            return 0
         cur.execute(
             "delete from public.index_top_holdings where index_code = %s and as_of_date = %s",
             (index_code, as_of_date),

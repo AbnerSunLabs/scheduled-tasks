@@ -6,6 +6,8 @@
 
 响应 ``data.rows`` 固定是最新一个数据日的 20 行：前 10 行的 ``weight`` 是数字字符串，之后是 ``--``。
 每行有 ``dateStr``（数据日）、``seccode``、``secname``、``trade``（国证行业）。
+回包和上面说的不一样（日期不是 YYYY-MM-DD、有权重却没有代码或简称、权重是别的写法）时报错，
+不悄悄跳过：跳过一行再顺位往前顶，写进库的名次就是错的。
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import ssl
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from datetime import date
 from typing import Any
 
 import certifi
@@ -28,7 +31,6 @@ USER_AGENT = (
 )
 REFERER = "https://www.cnindex.com.cn/module/index-detail.html"
 DETAIL_PATH = "/sample-detail/detail"
-HOLDING_COUNT = 10
 REQUEST_TIMEOUT_SEC = 30.0
 
 
@@ -61,14 +63,30 @@ def _http_get_json(url: str, *, timeout: float = REQUEST_TIMEOUT_SEC) -> dict[st
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _weight(value: Any) -> float | None:
-    # 第 11 名以后官网给的是 "--"，不算一条权重
-    if value is None or value == "":
+def _weight(value: Any, position: int) -> float | None:
+    """占位的 ``--``、空值不算权重；别的写不成数字的值说明回包变了，报错。"""
+    if value == "--" or value is None or value == "":
         return None
     try:
         return float(value)
-    except (TypeError, ValueError):
-        return None
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"cnindex row {position}: bad weight {value!r}") from error
+
+
+def _date(value: Any, position: int) -> str:
+    """数据日认 ISO 的写法，统一成 ``YYYY-MM-DD``；别的写法报错，不让它带着别的样子进库。"""
+    text = str(value or "").strip()
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError as error:
+        raise ValueError(f"cnindex row {position}: bad dateStr {text!r}") from error
+
+
+def _status(payload: Any) -> str:
+    """回包里的状态码和消息，报错时带上；不把整个回包写进错误信息。"""
+    if not isinstance(payload, dict):
+        return f"non-object response {type(payload).__name__}"
+    return f"code={payload.get('code')!r} msg={str(payload.get('msg'))[:80]!r}"
 
 
 def parse_cnindex_detail(payload: dict[str, Any], index_code: str) -> dict[str, Any] | None:
@@ -77,25 +95,28 @@ def parse_cnindex_detail(payload: dict[str, Any], index_code: str) -> dict[str, 
     ``rows`` 每项是 ``holding_rank``（按官网给出的顺序，从 1 起）、``security_code``、
     ``security_name``、``weight_pct``（公布的权重，两位小数）、``precise_weight``（国证不给，恒为空）、
     ``industry_name``。
-    一条权重都没有时返回 ``None``（官网没有这只指数的数据）。
+    一条权重都没有时返回 ``None``（官网没有这只指数的数据）。回包里没有 ``rows`` 是接口出错了，抛
+    ``RuntimeError``。这里不限制行数，是不是正好十条由写入前的复核来卡。
     """
     data = payload.get("data")
     items = data.get("rows") if isinstance(data, dict) else None
     if not isinstance(items, list):
-        return None
+        raise RuntimeError(f"cnindex sample-detail returned no rows ({_status(payload)})")
 
     dated: list[tuple[str, dict[str, Any]]] = []
-    for item in items:
+    for position, item in enumerate(items, start=1):
         if not isinstance(item, dict):
             continue
-        weight = _weight(item.get("weight"))
+        weight = _weight(item.get("weight"), position)
+        if weight is None:
+            continue
         security_code = str(item.get("seccode") or "").strip()
         security_name = str(item.get("secname") or "").strip()
-        if weight is None or not security_code or not security_name:
-            continue
+        if not security_code or not security_name:
+            raise ValueError(f"cnindex row {position}: empty seccode or secname")
         dated.append(
             (
-                str(item.get("dateStr") or "").strip()[:10],
+                _date(item.get("dateStr"), position),
                 {
                     "security_code": security_code,
                     "security_name": security_name,
@@ -114,7 +135,7 @@ def parse_cnindex_detail(payload: dict[str, Any], index_code: str) -> dict[str, 
     return {
         "index_code": index_code.strip().upper(),
         "as_of_date": as_of_date,
-        "rows": rows[:HOLDING_COUNT],
+        "rows": rows,
     }
 
 
@@ -133,5 +154,5 @@ def fetch_index_top10(
     getter = http_get_json or _http_get_json
     payload = getter(f"{base_url.rstrip('/')}{DETAIL_PATH}?indexcode={code}&{query}")
     if not isinstance(payload, dict):
-        raise RuntimeError("cnindex sample-detail returned a non-object response")
+        raise RuntimeError(f"cnindex sample-detail returned {_status(payload)}")
     return parse_cnindex_detail(payload, index_code)

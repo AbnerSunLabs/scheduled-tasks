@@ -1,28 +1,41 @@
-"""指数前十大持仓：两家官网的解析、写入前的复核、逐只同步，以及闹钟名单和任务名单的对账。"""
+"""指数前十大持仓：两家官网的解析、写入前的复核、逐只同步、写库，以及闹钟、工作流和任务名单的对账。"""
 
 from __future__ import annotations
 
 import json
 import re
+from contextlib import ExitStack, contextmanager
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from scheduled_tasks.db import replace_index_top_holdings
-from scheduled_tasks.etf.cnindex_client import fetch_index_top10 as fetch_cnindex_top10
-from scheduled_tasks.etf.cnindex_client import parse_cnindex_detail
+from scheduled_tasks.etf.cnindex_client import (
+    REFERER as CNINDEX_REFERER,
+)
+from scheduled_tasks.etf.cnindex_client import (
+    fetch_index_top10 as fetch_cnindex_top10,
+)
+from scheduled_tasks.etf.cnindex_client import (
+    parse_cnindex_detail,
+)
 from scheduled_tasks.etf.csindex_client import fetch_index_top10 as fetch_csindex_top10
 from scheduled_tasks.etf.csindex_client import parse_csindex_top10
 from scheduled_tasks.jobs.sync_index_levels import INDEX_LEVEL_SPECS
 from scheduled_tasks.jobs.sync_index_top_holdings import (
     HOLDING_COUNT,
     INDEX_HOLDING_SPECS,
+    JOB_NAME,
     build_rows,
     covers_session,
     fetch_snapshot,
+    main,
+    run,
     sync_index_top_holdings,
     tidy_security_name,
 )
@@ -30,11 +43,17 @@ from scheduled_tasks.jobs.sync_index_top_holdings import (
 FIXTURES = Path(__file__).parent / "fixtures"
 REPO_ROOT = Path(__file__).parent.parent
 MIGRATIONS = REPO_ROOT / "src/scheduled_tasks/models/migrations"
+ALARM_MIGRATION = MIGRATIONS / "20261207_dispatch_index_top_holdings_from_db.sql"
 WORKFLOW = REPO_ROOT / ".github/workflows/sync-index-top-holdings.yml"
+MODULE = "scheduled_tasks.jobs.sync_index_top_holdings"
 
 
 def load_fixture(name: str) -> dict:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def alarm_sql() -> str:
+    return ALARM_MIGRATION.read_text(encoding="utf-8")
 
 
 def csindex_snapshot(**overrides) -> dict:
@@ -42,6 +61,16 @@ def csindex_snapshot(**overrides) -> dict:
     snapshot = parse_csindex_top10(load_fixture("csindex_top10_000905.json"), "000905.SH")
     assert snapshot is not None
     snapshot.update(overrides)
+    return snapshot
+
+
+def cnindex_snapshot() -> dict:
+    """国证 2026-12-03 创业板指的回包，解析后的样子。
+
+    样例是按当天的真实取值整理的，不是原样录下的。
+    """
+    snapshot = parse_cnindex_detail(load_fixture("cnindex_sample_detail_399006.json"), "399006.SZ")
+    assert snapshot is not None
     return snapshot
 
 
@@ -66,29 +95,122 @@ def ten_rows(weight: float = 1.0) -> list[dict]:
     ]
 
 
+def descending_rows() -> list[dict]:
+    """十条权重从大到小、合计 72.5% 的行。"""
+    return [
+        holdings(10 - rank / 2, holding_rank=rank, security_code=str(600000 + rank))
+        for rank in range(1, 11)
+    ]
+
+
+def cnindex_row(code: str, name: str, weight: str, trade: str, day: str = "2026-12-03") -> dict:
+    return {
+        "dateStr": day,
+        "indexcode": "399006",
+        "indexname": "创业板指",
+        "seccode": code,
+        "secname": name,
+        "trade": trade,
+        "weight": weight,
+    }
+
+
+def ten_placeholder_rows() -> list[dict]:
+    """第 11 名以后官网给的占位行。"""
+    return [cnindex_row("--", "--", "--", "--") for _ in range(10)]
+
+
 class FakeConn:
-    """只记提交、回滚次数的假连接。"""
+    """假连接：记下提交、回滚的先后次序。"""
 
     def __init__(self) -> None:
-        self.commits = 0
-        self.rollbacks = 0
+        self.events: list[str] = []
+        self.closed = False
+
+    @property
+    def commits(self) -> int:
+        return self.events.count("commit")
+
+    @property
+    def rollbacks(self) -> int:
+        return self.events.count("rollback")
 
     def commit(self) -> None:
-        self.commits += 1
+        self.events.append("commit")
 
     def rollback(self) -> None:
-        self.rollbacks += 1
+        self.events.append("rollback")
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class FakeWriter:
-    """替下写库的那一步，记下每次写了什么。"""
+    """替下写库的那一步，记下每次写了什么；可以指定哪几只写的时候出错。"""
 
-    def __init__(self) -> None:
+    def __init__(self, fail_on: set[str] | None = None) -> None:
         self.batches: list[tuple[str, str, list[dict]]] = []
+        self.fail_on = fail_on or set()
 
-    def __call__(self, conn, index_code: str, as_of_date: str, rows: list[dict]) -> int:
+    def __call__(self, conn: Any, index_code: str, as_of_date: str, rows: list[dict]) -> int:
+        if index_code in self.fail_on:
+            raise RuntimeError("db down")
         self.batches.append((index_code, as_of_date, list(rows)))
         return len(rows)
+
+
+def published_snapshots(as_of_date: str = "2026-12-07") -> dict[str, dict]:
+    """16 只指数都换到了同一天的快照。"""
+    return {
+        code: {"as_of_date": as_of_date, "rows": descending_rows()}
+        for code, _ in INDEX_HOLDING_SPECS
+    }
+
+
+@contextmanager
+def patched_job(
+    snapshots: dict[str, dict],
+    tmp_path: Path,
+    writer: FakeWriter | None = None,
+):
+    """把任务对外的接触面都换成假的：连接、运行记录、两家官网、写库、摘要文件。"""
+    conn = FakeConn()
+    created: dict[str, Any] = {}
+    finished: dict[str, Any] = {}
+
+    def fake_create(
+        _conn: Any, job_name: str, codes: tuple[str, ...], meta: dict | None = None
+    ) -> int:
+        created.update(job_name=job_name, codes=codes, meta=meta)
+        return 7
+
+    def fake_finish(
+        _conn: Any,
+        run_id: int,
+        success_codes: list[str],
+        failures: list[dict],
+        meta: dict | None = None,
+    ) -> None:
+        finished.update(run_id=run_id, success_codes=success_codes, failures=failures, meta=meta)
+
+    def fake_fetch(code: str, *_args: object) -> dict | None:
+        return snapshots.get(code)
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch(
+                f"{MODULE}.load_settings",
+                return_value=SimpleNamespace(database_url="postgresql://unused"),
+            )
+        )
+        stack.enter_context(patch(f"{MODULE}.connect", return_value=conn))
+        stack.enter_context(patch(f"{MODULE}.create_sync_run", side_effect=fake_create))
+        stack.enter_context(patch(f"{MODULE}.finish_sync_run", side_effect=fake_finish))
+        stack.enter_context(patch(f"{MODULE}.replace_index_top_holdings", writer or FakeWriter()))
+        stack.enter_context(patch(f"{MODULE}.fetch_csindex_top10", side_effect=fake_fetch))
+        stack.enter_context(patch(f"{MODULE}.fetch_cnindex_top10", side_effect=fake_fetch))
+        stack.enter_context(patch(f"{MODULE}.SUMMARY_PATH", tmp_path / "summary.json"))
+        yield conn, created, finished, tmp_path / "summary.json"
 
 
 # ---------- 中证官网 ----------
@@ -119,10 +241,10 @@ def test_csindex_top10_requests_the_six_digit_code() -> None:
         seen.append(url)
         return load_fixture("csindex_top10_000905.json")
 
-    assert (
-        fetch_csindex_top10(" 930955.CSI ", http_get_json=getter, base_url="https://example.test/")
-        is not None
+    result = fetch_csindex_top10(
+        " 930955.CSI ", http_get_json=getter, base_url="https://example.test/"
     )
+    assert result is not None
     assert seen == ["https://example.test/csindex-home/index/weight/top10new/930955"]
 
 
@@ -136,9 +258,40 @@ def test_csindex_top10_returns_none_when_the_site_has_no_data() -> None:
         is None
     )
     assert (
+        parse_csindex_top10({"code": 200, "data": {"weightList": "not a list"}}, "399006.SZ")
+        is None
+    )
+    assert (
         parse_csindex_top10({"code": 200, "data": {"weightList": [{"rowNum": "1"}]}}, "399006.SZ")
         is None
     )
+
+
+def test_csindex_top10_refuses_a_date_that_is_not_an_iso_date() -> None:
+    # 数据日带着别的写法进库，Postgres 认，任务却会把它判成「还没发布」。所以在这里就拒掉
+    with pytest.raises(ValueError, match="bad updateDate '2026/12/04'"):
+        parse_csindex_top10(
+            {"code": 200, "data": {"updateDate": "2026/12/04", "weightList": [{"rowNum": "1"}]}},
+            "000905.SH",
+        )
+
+    # 紧凑写法是合法的 ISO，统一成带横线的
+    payload = load_fixture("csindex_top10_000905.json")
+    payload["data"]["updateDate"] = "20261204"
+    assert parse_csindex_top10(payload, "000905.SH")["as_of_date"] == "2026-12-04"
+
+
+def test_csindex_top10_drops_a_row_whose_rank_is_not_a_whole_number() -> None:
+    payload = load_fixture("csindex_top10_000905.json")
+    payload["data"]["weightList"][2]["rowNum"] = "2.5"
+
+    snapshot = parse_csindex_top10(payload, "000905.SH")
+
+    assert snapshot is not None
+    assert len(snapshot["rows"]) == 9
+    # 少了一条，写入前的复核会拦住
+    with pytest.raises(ValueError, match="expected 10 holdings, got 9"):
+        build_rows("000905.SH", "csindex", snapshot)
 
 
 @pytest.mark.parametrize(
@@ -156,14 +309,26 @@ def test_csindex_top10_raises_on_an_error_response(payload: dict) -> None:
         fetch_csindex_top10("000905.SH", http_get_json=getter)
 
 
+def test_csindex_top10_keeps_the_error_message_short_and_handles_a_non_object() -> None:
+    def huge(_url: str) -> dict:
+        return {"code": 500, "data": {"padding": "x" * 5000}}
+
+    with pytest.raises(RuntimeError) as caught:
+        fetch_csindex_top10("000905.SH", http_get_json=huge)
+    # 报错会写进 sync_runs，不能把整个回包带进去
+    assert len(str(caught.value)) < 300
+
+    with pytest.raises(RuntimeError, match="non-object"):
+        fetch_csindex_top10("000905.SH", http_get_json=lambda _url: [1, 2])  # type: ignore[return-value]
+
+
 # ---------- 国证官网 ----------
 
 
 def test_cnindex_detail_takes_the_ten_weights_and_skips_the_placeholders() -> None:
     # 国证 2026-12-03 创业板指的回包：前 10 行有权重，后 10 行是 "--"
-    snapshot = parse_cnindex_detail(load_fixture("cnindex_sample_detail_399006.json"), "399006.SZ")
+    snapshot = cnindex_snapshot()
 
-    assert snapshot is not None
     assert snapshot["index_code"] == "399006.SZ"
     assert snapshot["as_of_date"] == "2026-12-03"
     assert len(snapshot["rows"]) == 10
@@ -180,20 +345,8 @@ def test_cnindex_detail_takes_the_ten_weights_and_skips_the_placeholders() -> No
 
 
 def test_cnindex_detail_keeps_only_the_latest_date() -> None:
-    stale = {
-        "dateStr": "2026-12-02",
-        "seccode": "000001",
-        "secname": "平安银行",
-        "trade": "金融",
-        "weight": "9.9",
-    }
-    latest = {
-        "dateStr": "2026-12-03",
-        "seccode": "300750",
-        "secname": "宁德时代",
-        "trade": "工业",
-        "weight": "12.87",
-    }
+    stale = cnindex_row("000001", "平安银行", "9.9", "金融", day="2026-12-02")
+    latest = cnindex_row("300750", "宁德时代", "12.87", "工业")
     snapshot = parse_cnindex_detail({"data": {"rows": [stale, latest]}}, "399006.SZ")
 
     assert snapshot is not None
@@ -202,10 +355,51 @@ def test_cnindex_detail_keeps_only_the_latest_date() -> None:
     assert snapshot["rows"][0]["holding_rank"] == 1
 
 
-def test_cnindex_detail_returns_none_without_rows() -> None:
-    assert parse_cnindex_detail({"data": None}, "399006.SZ") is None
-    assert parse_cnindex_detail({"data": {"rows": []}}, "399006.SZ") is None
-    assert parse_cnindex_detail({"data": {"rows": [{"weight": "--"}]}}, "399006.SZ") is None
+def test_cnindex_detail_returns_none_when_no_row_has_a_weight() -> None:
+    placeholders = [cnindex_row("--", "--", "--", "--") for _ in range(20)]
+
+    assert parse_cnindex_detail({"data": {"rows": placeholders}}, "399006.SZ") is None
+
+
+def test_cnindex_detail_raises_when_the_response_has_no_rows() -> None:
+    # 接口出错时不会带 rows：这是出错，不是「没有这只指数的数据」
+    with pytest.raises(RuntimeError, match=r"no rows \(code=500 msg='busy'\)"):
+        parse_cnindex_detail({"code": 500, "msg": "busy"}, "399006.SZ")
+    with pytest.raises(RuntimeError, match="non-object"):
+        fetch_cnindex_top10("399006.SZ", http_get_json=lambda _url: [1])  # type: ignore[return-value]
+
+
+@pytest.mark.parametrize(
+    ("row", "message"),
+    [
+        (cnindex_row("300750", "宁德时代", "12.87%", "工业"), "bad weight"),
+        (cnindex_row("300750", "宁德时代", "abc", "工业"), "bad weight"),
+        (cnindex_row("", "宁德时代", "12.87", "工业"), "empty seccode"),
+        (cnindex_row("300750", "  ", "12.87", "工业"), "empty seccode or secname"),
+        (cnindex_row("300750", "宁德时代", "12.87", "工业", day="2026/12/03"), "bad dateStr"),
+        (cnindex_row("300750", "宁德时代", "12.87", "工业", day=""), "bad dateStr"),
+    ],
+)
+def test_cnindex_detail_refuses_a_broken_row_instead_of_skipping_it(
+    row: dict, message: str
+) -> None:
+    # 悄悄跳过一行、后面的顺位顶上，写进库的名次就是错的
+    with pytest.raises(ValueError, match=message):
+        parse_cnindex_detail({"data": {"rows": [row] + ten_placeholder_rows()}}, "399006.SZ")
+
+
+def test_cnindex_detail_does_not_truncate_to_ten_rows() -> None:
+    # 官网哪天多给了几行有权重的：这里不截，交给写入前的复核报错，免得把错的名次写进去
+    rows = [
+        cnindex_row(str(300000 + rank), f"股票{rank}", str(30 - rank), "工业")
+        for rank in range(1, 13)
+    ]
+    snapshot = parse_cnindex_detail({"data": {"rows": rows}}, "399006.SZ")
+
+    assert snapshot is not None
+    assert len(snapshot["rows"]) == 12
+    with pytest.raises(ValueError, match="expected 10 holdings, got 12"):
+        build_rows("399006.SZ", "cnindex", snapshot)
 
 
 def test_cnindex_rejects_a_bad_code_before_the_request() -> None:
@@ -216,20 +410,51 @@ def test_cnindex_rejects_a_bad_code_before_the_request() -> None:
         fetch_cnindex_top10("39A006", http_get_json=fail)
 
 
-def test_cnindex_requests_with_the_site_headers_and_six_digit_code() -> None:
+def test_cnindex_requests_the_six_digit_code() -> None:
     seen: list[str] = []
 
     def getter(url: str) -> dict:
         seen.append(url)
         return load_fixture("cnindex_sample_detail_399006.json")
 
-    assert (
-        fetch_cnindex_top10("399606.SZ", http_get_json=getter, base_url="https://example.test/")
-        is not None
+    result = fetch_cnindex_top10(
+        "399606.SZ", http_get_json=getter, base_url="https://example.test/"
     )
+    assert result is not None
     assert seen == [
         "https://example.test/sample-detail/detail?indexcode=399606&pageNum=1&rows=20&isFirstCall=1"
     ]
+
+
+def test_cnindex_sends_the_site_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    class FakeResponse:
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
+        def read(self) -> bytes:
+            return json.dumps(load_fixture("cnindex_sample_detail_399006.json")).encode()
+
+    def fake_urlopen(
+        request: Any, timeout: float | None = None, context: Any = None
+    ) -> FakeResponse:
+        seen["url"] = request.full_url
+        seen["headers"] = {name.lower(): value for name, value in request.header_items()}
+        seen["timeout"] = timeout
+        return FakeResponse()
+
+    monkeypatch.setattr("scheduled_tasks.etf.cnindex_client.urllib.request.urlopen", fake_urlopen)
+
+    assert fetch_cnindex_top10("399006.SZ") is not None
+    assert seen["headers"]["x-requested-with"] == "XMLHttpRequest"
+    assert seen["headers"]["referer"] == CNINDEX_REFERER
+    assert "Mozilla/5.0" in seen["headers"]["user-agent"]
+    # 这个接口慢，超时放得比较宽
+    assert seen["timeout"] >= 30
 
 
 # ---------- 写入前的复核 ----------
@@ -242,9 +467,7 @@ def test_alignment_spaces_in_names_are_removed() -> None:
 
 
 def test_real_snapshots_pass_and_become_ten_ordered_rows() -> None:
-    cnindex = parse_cnindex_detail(load_fixture("cnindex_sample_detail_399006.json"), "399006.SZ")
-    assert cnindex is not None
-    for source, snapshot in (("csindex", csindex_snapshot()), ("cnindex", cnindex)):
+    for source, snapshot in (("csindex", csindex_snapshot()), ("cnindex", cnindex_snapshot())):
         rows = build_rows(snapshot["index_code"], source, snapshot)
 
         assert len(rows) == HOLDING_COUNT
@@ -288,12 +511,13 @@ def test_name_is_tidied_before_writing() -> None:
         {
             "as_of_date": "2026-12-04",
             "rows": [
-                holdings(security_name="五 粮 液", holding_rank=rank) for rank in range(1, 11)
+                holdings(10 - rank / 2, holding_rank=rank, security_name="五 粮 液")
+                for rank in range(1, 11)
             ],
         },
     )
 
-    assert rows[0]["security_name"] == "五粮液"
+    assert all(row["security_name"] == "五粮液" for row in rows)
 
 
 @pytest.mark.parametrize(
@@ -316,6 +540,28 @@ def test_name_is_tidied_before_writing() -> None:
             ],
             "out of",
         ),
+        # 原数大于 0，按两位小数记却是 0.00：复核就得拦住，不能等到数据库报错
+        (
+            [
+                holdings(holding_rank=rank, weight_pct=1 if rank < 10 else 0.004)
+                for rank in range(1, 11)
+            ],
+            "out of",
+        ),
+        (
+            [
+                holdings(holding_rank=rank, weight_pct=101 if rank == 1 else 1)
+                for rank in range(1, 11)
+            ],
+            "out of",
+        ),
+        (
+            [
+                holdings(holding_rank=rank, precise_weight=126.39 if rank == 1 else 1)
+                for rank in range(1, 11)
+            ],
+            "precise_weight",
+        ),
         (
             [
                 holdings(holding_rank=rank, security_code="  " if rank == 1 else "600000")
@@ -330,13 +576,16 @@ def test_name_is_tidied_before_writing() -> None:
             ],
             "empty",
         ),
-        ([holdings(11, holding_rank=rank) for rank in range(1, 11)], "sum up to 110"),
+        ([holdings(11, holding_rank=rank) for rank in range(1, 11)], "top holdings sum up to 110"),
+        # 公布的权重合计没超，未取整的权重合计超了：网站按未取整的算「前十合计」
         (
-            [
-                holdings(holding_rank=rank, precise_weight=126.39 if rank == 1 else 1)
-                for rank in range(1, 11)
-            ],
-            "precise_weight",
+            [holdings(9, holding_rank=rank, precise_weight=10.5) for rank in range(1, 11)],
+            "unrounded top holdings",
+        ),
+        # 名次是按权重从大到小排的
+        (
+            [holdings(5 if rank == 2 else 1, holding_rank=rank) for rank in range(1, 11)],
+            "rank 2 outweighs rank 1",
         ),
     ],
 )
@@ -371,14 +620,8 @@ def test_session_is_covered_only_when_the_site_date_matches() -> None:
 
 def test_fetch_snapshot_routes_each_index_to_its_site() -> None:
     with (
-        patch(
-            "scheduled_tasks.jobs.sync_index_top_holdings.fetch_csindex_top10",
-            return_value={"a": 1},
-        ) as csi,
-        patch(
-            "scheduled_tasks.jobs.sync_index_top_holdings.fetch_cnindex_top10",
-            return_value={"b": 2},
-        ) as cni,
+        patch(f"{MODULE}.fetch_csindex_top10", return_value={"a": 1}) as csi,
+        patch(f"{MODULE}.fetch_cnindex_top10", return_value={"b": 2}) as cni,
     ):
         assert fetch_snapshot("000905.SH", "csindex") == {"a": 1}
         assert fetch_snapshot("399006.SZ", "cnindex") == {"b": 2}
@@ -393,39 +636,55 @@ def test_fetch_snapshot_routes_each_index_to_its_site() -> None:
 
 def test_all_published_sync_commits_each_index_once() -> None:
     conn, writer = FakeConn(), FakeWriter()
-    snapshots = {
-        code: {"as_of_date": "2026-12-07", "rows": ten_rows()} for code, _ in INDEX_HOLDING_SPECS
-    }
 
-    with patch("scheduled_tasks.jobs.sync_index_top_holdings.replace_index_top_holdings", writer):
+    with patch(f"{MODULE}.replace_index_top_holdings", writer):
         summary = sync_index_top_holdings(
             conn,
             session_day=date(2026, 12, 7),
             require_session=True,
-            fetch=lambda code, _source: snapshots[code],
+            fetch=lambda code, _source: published_snapshots()[code],
         )
 
     assert summary.status == "success"
     assert summary.success_codes == [code for code, _ in INDEX_HOLDING_SPECS]
     assert summary.failure_codes == []
-    assert conn.commits == len(INDEX_HOLDING_SPECS)
-    assert conn.rollbacks == 0
+    # 每只都是「写、提交」，没有回滚
+    assert conn.events == ["commit"] * len(INDEX_HOLDING_SPECS)
     # 每只都是整批十行，数据日用官网给的那一天
     assert all(len(rows) == HOLDING_COUNT for _, _, rows in writer.batches)
     assert {as_of for _, as_of, _ in writer.batches} == {"2026-12-07"}
     assert summary.as_of_dates["399006.SZ"] == "2026-12-07"
+    assert summary.row_counts["000905.SH"] == HOLDING_COUNT
+
+
+def test_an_unchanged_snapshot_counts_as_done_without_new_rows() -> None:
+    # 闹钟重试时库里这一期已经在了：写库那一步不动它、返回 0，这一只照样算完成
+    conn, writer = FakeConn(), FakeWriter()
+
+    def unchanged(_conn: Any, index_code: str, as_of: str, rows: list[dict]) -> int:
+        writer.batches.append((index_code, as_of, list(rows)))
+        return 0
+
+    with patch(f"{MODULE}.replace_index_top_holdings", unchanged):
+        summary = sync_index_top_holdings(
+            conn,
+            session_day=date(2026, 12, 7),
+            require_session=True,
+            fetch=lambda code, _source: published_snapshots()[code],
+        )
+
+    assert summary.status == "success"
+    assert summary.row_counts == {code: 0 for code, _ in INDEX_HOLDING_SPECS}
 
 
 def test_site_not_updated_yet_counts_as_missing_and_will_be_retried_next_slot() -> None:
     conn, writer = FakeConn(), FakeWriter()
-    snapshots = {
-        code: {"as_of_date": "2026-12-07", "rows": ten_rows()} for code, _ in INDEX_HOLDING_SPECS
-    }
+    snapshots = published_snapshots()
     # 国证两只还没换到当天
-    snapshots["399006.SZ"] = {"as_of_date": "2026-12-04", "rows": ten_rows()}
-    snapshots["399606.SZ"] = {"as_of_date": "2026-12-04", "rows": ten_rows()}
+    snapshots["399006.SZ"] = {"as_of_date": "2026-12-04", "rows": descending_rows()}
+    snapshots["399606.SZ"] = {"as_of_date": "2026-12-04", "rows": descending_rows()}
 
-    with patch("scheduled_tasks.jobs.sync_index_top_holdings.replace_index_top_holdings", writer):
+    with patch(f"{MODULE}.replace_index_top_holdings", writer):
         summary = sync_index_top_holdings(
             conn,
             session_day=date(2026, 12, 7),
@@ -444,11 +703,9 @@ def test_site_not_updated_yet_counts_as_missing_and_will_be_retried_next_slot() 
 
 def test_manual_run_without_a_date_takes_whatever_the_site_has() -> None:
     conn, writer = FakeConn(), FakeWriter()
-    snapshots = {
-        code: {"as_of_date": "2026-12-04", "rows": ten_rows()} for code, _ in INDEX_HOLDING_SPECS
-    }
+    snapshots = published_snapshots("2026-12-04")
 
-    with patch("scheduled_tasks.jobs.sync_index_top_holdings.replace_index_top_holdings", writer):
+    with patch(f"{MODULE}.replace_index_top_holdings", writer):
         summary = sync_index_top_holdings(
             conn,
             session_day=date(2026, 12, 7),
@@ -469,10 +726,10 @@ def test_one_failure_rolls_back_only_that_index() -> None:
         if code == "399989.SZ":
             return None  # 官网没有这只指数的数据
         if code == "000300.SH":
-            return {"as_of_date": "2026-12-07", "rows": ten_rows()[:9]}  # 只有九条
-        return {"as_of_date": "2026-12-07", "rows": ten_rows()}
+            return {"as_of_date": "2026-12-07", "rows": descending_rows()[:9]}  # 只有九条
+        return published_snapshots()[code]
 
-    with patch("scheduled_tasks.jobs.sync_index_top_holdings.replace_index_top_holdings", writer):
+    with patch(f"{MODULE}.replace_index_top_holdings", writer):
         summary = sync_index_top_holdings(
             conn,
             session_day=date(2026, 12, 7),
@@ -497,32 +754,210 @@ def test_one_failure_rolls_back_only_that_index() -> None:
     }
 
 
+def test_a_failure_while_writing_rolls_back_that_index_and_the_others_still_commit() -> None:
+    # 写库那一步出错（比如连接断了）：这一只回滚，前后的照常提交，次序是「写、提交或回滚」交替
+    conn = FakeConn()
+    failing = "399971.SZ"
+    writer = FakeWriter(fail_on={failing})
+
+    with patch(f"{MODULE}.replace_index_top_holdings", writer):
+        summary = sync_index_top_holdings(
+            conn,
+            session_day=date(2026, 12, 7),
+            require_session=True,
+            fetch=lambda code, _source: published_snapshots()[code],
+        )
+
+    expected = ["rollback" if code == failing else "commit" for code, _ in INDEX_HOLDING_SPECS]
+    assert conn.events == expected
+    assert summary.failure_codes == [failing]
+    assert summary.errors == [{"index_code": failing, "error": "db down"}]
+    assert failing not in {code for code, _, _ in writer.batches}
+
+
+# ---------- 任务入口 ----------
+
+
+def test_run_takes_the_date_from_the_alarm_and_records_the_run(tmp_path: Path) -> None:
+    monkeypatch_env: dict[str, str] = {"SESSION_DATE": "2026-12-07"}
+    with patch.dict("os.environ", monkeypatch_env):
+        with patched_job(published_snapshots(), tmp_path) as (
+            conn,
+            created,
+            finished,
+            summary_file,
+        ):
+            summary = run()
+
+    assert created["job_name"] == JOB_NAME
+    assert created["codes"] == tuple(code for code, _ in INDEX_HOLDING_SPECS)
+    assert created["meta"] == {
+        "session_date": "2026-12-07",
+        "require_session": True,
+        "index_count": len(INDEX_HOLDING_SPECS),
+    }
+    assert summary.run_id == 7
+    assert summary.status == "success"
+    assert finished["run_id"] == 7
+    assert finished["failures"] == []
+    assert finished["meta"]["job"] == JOB_NAME
+    assert finished["meta"]["as_of_dates"]["000905.SH"] == "2026-12-07"
+    assert conn.closed
+    assert json.loads(summary_file.read_text(encoding="utf-8"))["status"] == "success"
+
+
+def test_run_without_a_date_is_a_backfill(tmp_path: Path) -> None:
+    monkeypatch_env = {"SESSION_DATE": ""}
+    with patch.dict("os.environ", monkeypatch_env):
+        with patched_job(published_snapshots("2026-12-04"), tmp_path) as (
+            _conn,
+            created,
+            _finished,
+            _file,
+        ):
+            summary = run()
+
+    assert created["meta"]["require_session"] is False
+    # 官网手上是哪一期就写哪一期，不要求是运行当天
+    assert summary.status == "success"
+    assert set(summary.as_of_dates.values()) == {"2026-12-04"}
+
+
+def test_main_exits_zero_on_success_and_one_when_something_is_not_done(tmp_path: Path) -> None:
+    monkeypatch_env = {"SESSION_DATE": "2026-12-07"}
+    with patch.dict("os.environ", monkeypatch_env):
+        with patched_job(published_snapshots(), tmp_path):
+            assert main([]) == 0
+        stale = published_snapshots()
+        stale["000300.SH"] = {"as_of_date": "2026-12-04", "rows": descending_rows()}
+        with patched_job(stale, tmp_path):
+            assert main([]) == 1
+
+
 # ---------- 写库的那一步 ----------
 
 
-def test_replace_deletes_the_day_before_inserting_and_leaves_the_commit_to_the_caller() -> None:
+def stored_rows(rows: list[dict], change: dict | None = None) -> list[dict]:
+    """库里的行读出来的样子：数值列已经变成库里的类型。"""
+    return [
+        {
+            "holding_rank": row["holding_rank"],
+            "security_code": row["security_code"],
+            "security_name": row["security_name"],
+            "weight_pct": Decimal(row["weight_pct"]),
+            "precise_weight": row["precise_weight"],
+            "industry_name": row["industry_name"],
+            "source": row["source"],
+        }
+        for row in rows
+    ]
+
+
+def fake_connection(stored: list[dict]) -> MagicMock:
+    """假连接：查库时返回 ``stored`` 这些已有的行。"""
     conn = MagicMock()
+    conn.cursor.return_value.__enter__.return_value.fetchall.return_value = stored
+    return conn
+
+
+def statements(conn: MagicMock) -> list[str]:
+    """写库函数在游标上调用的语句类型，按先后次序。"""
     cur = conn.cursor.return_value.__enter__.return_value
+    return [call[0] for call in cur.mock_calls if call[0] in {"execute", "executemany"}]
+
+
+def cursor_of(conn: MagicMock) -> MagicMock:
+    return conn.cursor.return_value.__enter__.return_value
+
+
+def test_replace_selects_then_deletes_then_inserts_and_leaves_the_commit_to_the_caller() -> None:
     rows = build_rows("000905.SH", "csindex", csindex_snapshot())
+    conn = fake_connection([])
 
     written = replace_index_top_holdings(conn, "000905.SH", "2026-12-04", rows)
 
     assert written == HOLDING_COUNT
-    executed = cur.execute.call_args_list
-    assert executed[0].args[0].startswith("delete from public.index_top_holdings")
-    assert executed[0].args[1] == ("000905.SH", "2026-12-04")
+    assert statements(conn) == ["execute", "execute", "executemany"]
+    cur = cursor_of(conn)
+    executed = [call.args[0] for call in cur.execute.call_args_list]
+    assert "select holding_rank" in executed[0]
+    assert executed[1].startswith("delete from public.index_top_holdings")
+    assert cur.execute.call_args_list[1].args[1] == ("000905.SH", "2026-12-04")
     assert "insert into public.index_top_holdings" in cur.executemany.call_args.args[0]
     assert cur.executemany.call_args.args[1] == rows
+    # 提交、回滚留给调用方
     conn.commit.assert_not_called()
 
 
+def test_replace_leaves_an_identical_snapshot_alone() -> None:
+    # 闹钟重试时官网手上这一期没变：不删了重写，「首次写入时间」也就不会刷新
+    rows = build_rows("000905.SH", "csindex", csindex_snapshot())
+    conn = fake_connection(stored_rows(rows))
+
+    written = replace_index_top_holdings(conn, "000905.SH", "2026-12-04", rows)
+
+    assert written == 0
+    assert statements(conn) == ["execute"]
+    cursor_of(conn).executemany.assert_not_called()
+
+
+def test_replace_treats_a_float_that_lost_digits_on_the_way_out_as_unchanged() -> None:
+    # 经 Supabase 的连接池读回来时，浮点数只保留 15 位有效数字：同一个数入库前和读回来差在第 16 位上
+    # （对着线上库预演时看到的）。这不算变了
+    rows = build_rows("000905.SH", "csindex", csindex_snapshot())
+    assert rows[0]["precise_weight"] == 1.242296676189807
+    lossy = [dict(row, precise_weight=float(f"{row['precise_weight']:.15g}")) for row in rows]
+    assert lossy[0]["precise_weight"] == 1.24229667618981
+    conn = fake_connection(stored_rows(lossy))
+
+    assert replace_index_top_holdings(conn, "000905.SH", "2026-12-04", rows) == 0
+
+    assert statements(conn) == ["execute"]
+
+
+def test_replace_rewrites_when_the_unrounded_weight_really_changed() -> None:
+    rows = build_rows("000905.SH", "csindex", csindex_snapshot())
+    changed = [dict(row, precise_weight=row["precise_weight"] + 0.001) for row in rows]
+    conn = fake_connection(stored_rows(rows))
+
+    assert replace_index_top_holdings(conn, "000905.SH", "2026-12-04", changed) == HOLDING_COUNT
+
+    assert statements(conn) == ["execute", "execute", "executemany"]
+
+
+def test_replace_rewrites_when_the_stored_rows_are_fewer() -> None:
+    # 库里只有九行（写了一半的旧状态）：和十行不一样，要重写
+    rows = build_rows("000905.SH", "csindex", csindex_snapshot())
+    conn = fake_connection(stored_rows(rows[:9]))
+
+    assert replace_index_top_holdings(conn, "000905.SH", "2026-12-04", rows) == HOLDING_COUNT
+
+
+def test_replace_rewrites_when_a_value_differs() -> None:
+    stored = build_rows("000905.SH", "csindex", csindex_snapshot())
+    incoming = build_rows("000905.SH", "csindex", csindex_snapshot(as_of_date="2026-12-04"))
+    # 官网把第 1 名的权重改了
+    incoming[0] = dict(incoming[0], weight_pct=Decimal("1.25"))
+    conn = fake_connection(stored_rows(stored))
+
+    written = replace_index_top_holdings(conn, "000905.SH", "2026-12-04", incoming)
+
+    assert written == HOLDING_COUNT
+    assert statements(conn) == ["execute", "execute", "executemany"]
+
+
 def test_replace_with_no_rows_only_deletes() -> None:
-    conn = MagicMock()
-    cur = conn.cursor.return_value.__enter__.return_value
+    # 库里有、这次要写的没有：只删不写。库里本来就没有就什么都不做
+    rows = build_rows("000905.SH", "csindex", csindex_snapshot())
+    conn = fake_connection(stored_rows(rows))
 
     assert replace_index_top_holdings(conn, "000905.SH", "2026-12-04", []) == 0
 
-    cur.executemany.assert_not_called()
+    assert statements(conn) == ["execute", "execute"]
+    cursor_of(conn).executemany.assert_not_called()
+    empty = fake_connection([])
+    assert replace_index_top_holdings(empty, "000905.SH", "2026-12-04", []) == 0
+    assert statements(empty) == ["execute"]
 
 
 # ---------- 名单、闹钟、工作流之间的对账 ----------
@@ -540,32 +975,87 @@ def test_holding_specs_match_the_close_sync_list_and_the_known_sources() -> None
     }
 
 
+def alarm_function_body(name: str) -> str:
+    return (
+        alarm_sql().split(f"create or replace function private.{name}", 1)[1].split("\n$$;", 1)[0]
+    )
+
+
 def test_alarm_migration_judges_completeness_against_the_same_list() -> None:
-    sql = (MIGRATIONS / "20261207_dispatch_index_top_holdings_from_db.sql").read_text(
-        encoding="utf-8"
+    body = alarm_function_body("index_top_holdings_complete(")
+    listed = re.findall(r"'([0-9]{6}\.[A-Z]{2,3})'", body)
+
+    assert len(listed) == len(set(listed))
+    assert sorted(listed) == sorted(code for code, _ in INDEX_HOLDING_SPECS)
+    assert "having count(*) = 10" in body
+    assert f"select count(*) = {len(INDEX_HOLDING_SPECS)}" in body
+
+
+def test_alarm_binds_each_slot_to_the_right_function_at_shanghai_times() -> None:
+    slots = re.findall(
+        r"cron\.schedule\(\s*'([^']+)',\s*'([^']+)',\s*\$\$select private\.(\w+)\(\)\$\$",
+        alarm_sql(),
     )
-    listed = re.findall(r"'([0-9]{6}\.[A-Z]{2,3})'", sql)
 
-    assert sorted(set(listed)) == sorted(code for code, _ in INDEX_HOLDING_SPECS)
-    assert "having count(*) = 10" in sql
-    assert f"select count(*) = {len(INDEX_HOLDING_SPECS)}" in sql
+    # 库时钟是 UTC，北京时间比它早 8 小时；都只在工作日叫。
+    # 早上那一档补前一工作日的，另外三档拿当天的
+    assert slots == [
+        ("dispatch-index-top-holdings-0830", "30 0 * * 1-5", "dispatch_index_top_holdings_morning"),
+        (
+            "dispatch-index-top-holdings-2030",
+            "30 12 * * 1-5",
+            "dispatch_index_top_holdings_evening",
+        ),
+        (
+            "dispatch-index-top-holdings-2130",
+            "30 13 * * 1-5",
+            "dispatch_index_top_holdings_evening",
+        ),
+        (
+            "dispatch-index-top-holdings-2230",
+            "30 14 * * 1-5",
+            "dispatch_index_top_holdings_evening",
+        ),
+    ]
 
 
-def test_alarm_calls_the_workflow_that_exists_with_shanghai_times() -> None:
-    sql = (MIGRATIONS / "20261207_dispatch_index_top_holdings_from_db.sql").read_text(
-        encoding="utf-8"
+@pytest.mark.parametrize(
+    "name",
+    ["dispatch_index_top_holdings_evening", "dispatch_index_top_holdings_morning"],
+)
+def test_alarm_functions_take_the_date_from_the_clock_and_call_the_workflow(name: str) -> None:
+    definition = alarm_function_body(f"{name}()")
+    header, body = definition.split("as $$", 1)
+
+    assert "security definer" in header
+    # 和现有任务一个做法：库里的时间戳换成上海日期
+    assert "session_day := (timezone('Asia/Shanghai', clock_timestamp()))::date" in body
+    # 叫的就是仓库里这个工作流文件，带着日期
+    assert f"'{WORKFLOW.name}'" in body
+    assert re.search(r"jsonb_build_object\('session_date', to_char\(\w+, 'YYYY-MM-DD'\)\)", body)
+    # 16 只这一天的十行到齐了就不再叫
+    assert "if private.index_top_holdings_complete(" in body
+
+
+def test_morning_alarm_asks_for_the_previous_weekday() -> None:
+    body = alarm_function_body("dispatch_index_top_holdings_morning(")
+
+    # 周一往前是上周五，其余往前一天；那一天不交易日时由工作流里的闸门跳过
+    assert (
+        "target_day := session_day - case when extract(isodow from session_day) = 1 "
+        "then 3 else 1 end" in body
     )
-    schedules = dict(re.findall(r"cron\.schedule\('([^']+)', '([^']+)'", sql))
+    assert "index_top_holdings_complete(target_day)" in body
+    assert "to_char(target_day, 'YYYY-MM-DD')" in body
 
-    # 库时钟是 UTC，北京时间比它早 8 小时；都只在工作日叫
-    assert schedules == {
-        "dispatch-index-top-holdings-0830": "30 0 * * 1-5",
-        "dispatch-index-top-holdings-2030": "30 12 * * 1-5",
-        "dispatch-index-top-holdings-2130": "30 13 * * 1-5",
-        "dispatch-index-top-holdings-2230": "30 14 * * 1-5",
-    }
-    assert "session_day := (timezone('Asia/Shanghai', clock_timestamp()))::date" in sql
-    assert WORKFLOW.name in sql
+
+def test_workflow_runs_the_job_with_the_date_behind_the_trading_day_gate() -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    assert "python -m scheduled_tasks.jobs.sync_index_top_holdings" in workflow
+
+    assert f"python -m scheduled_tasks.jobs.{MODULE.rsplit('.', 1)[-1]}" in workflow
     assert "SESSION_DATE: ${{ inputs.session_date }}" in workflow
+    assert "enabled: ${{ inputs.session_date != '' }}" in workflow
+    assert "permissions:\n  contents: read" in workflow
+    # 工作流只靠人点或闹钟叫，不接收外部触发
+    assert "pull_request_target" not in workflow
+    assert "issue_comment" not in workflow

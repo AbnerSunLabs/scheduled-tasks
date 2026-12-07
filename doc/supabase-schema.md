@@ -127,13 +127,14 @@ RLS：
 
 ## 实体关系
 
-> **外键 vs 软关联**：真 FK 仅 `index_industry_weights.index_code` → `indices.code`、`index_daily_metrics.index_code` → `indices.code`（均为 `ON DELETE CASCADE`）。
+> **外键 vs 软关联**：真 FK 仅 `index_industry_weights.index_code` → `indices.code`、`index_daily_metrics.index_code` → `indices.code`、`index_top_holdings.index_code` → `indices.code`（均为 `ON DELETE CASCADE`）。
 > `etf_pool.tracking_index_code`、`index_valuation.tracking_index_code`、`etf_daily.etf_code` ↔ `etf_pool.etf_code`、`sync_runs.index_codes[]` 均为按代码的逻辑关联，**库中无 FK**。
 
 ```mermaid
 erDiagram
     indices ||--o{ index_industry_weights : "FK index_code"
     indices ||--o{ index_daily_metrics : "FK index_code"
+    indices ||--o{ index_top_holdings : "FK index_code"
     indices }o..o{ index_valuation : "软关联 tracking_index_code"
     indices }o..o{ etf_pool : "软关联 tracking_index_code"
     etf_pool }o..o{ etf_daily : "软关联 etf_code"
@@ -171,6 +172,16 @@ erDiagram
         numeric pb
         text price_source
         text valuation_source
+    }
+
+    index_top_holdings {
+        text index_code PK
+        date as_of_date PK
+        smallint holding_rank PK
+        text security_code
+        text security_name
+        numeric weight_pct
+        text source
     }
 
 ```
@@ -254,7 +265,7 @@ erDiagram
 
 **索引：** `idx_index_top_holdings_latest`：`(index_code, as_of_date DESC, holding_rank ASC)`，对应网站「一只指数最新一个数据日的十行」的读法。
 
-**写入：** `sync_index_top_holdings` 按指数、按数据日 **删旧写新**，十行在同一个事务里。网站把不足十行的最新一天当作没有数据，所以不能只写一部分。
+**写入：** `sync_index_top_holdings` 按指数、按数据日 **删旧写新**，十行在同一个事务里。网站把不足十行的最新一天当作没有数据，所以不能只写一部分。库里的内容和要写的逐行相同时不动它（闹钟重试时不会把同一期反复重写）。
 
 **RLS：** `index_top_holdings_select_anon` / `index_top_holdings_select_authenticated`（`USING (true)`；由 `20261207_index_top_holdings.sql` 幂等补齐）。
 
@@ -440,7 +451,9 @@ psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260721_add_index
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260807_grid_strategies.sql
 # 指数前十大持仓表 + 公开读 RLS（幂等；新库若已跑最新 schema.sql 仍建议执行以补 RLS）
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20261207_index_top_holdings.sql
-# 指数前十大持仓的闹钟（要等 sync-index-top-holdings.yml 合并进 main 之后再跑：闹钟叫的是主干上的工作流）
+# 指数前十大持仓的闹钟（要等 sync-index-top-holdings.yml 合并进 main 之后再跑：闹钟叫的是主干上的工作流）。
+# 前提是 20261108 的两份闹钟迁移已经跑过：20261108_dispatch_index_levels_from_db.sql 建了 private schema、
+# pg_cron、pg_net，20261108_dispatch_remaining_jobs_from_db.sql 建了 private.github_workflow_dispatch，这个闹钟靠它们叫醒工作流
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20261207_dispatch_index_top_holdings_from_db.sql
 # 下线汇率表（幂等；Live 若已 drop 则为 no-op）
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260721_drop_fx_rates.sql

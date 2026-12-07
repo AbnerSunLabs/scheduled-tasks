@@ -81,7 +81,10 @@ def _num(value: Any) -> float | None:
 
 def _int(value: Any) -> int | None:
     number = _num(value)
-    return int(number) if number is not None else None
+    # 1.5 这样的值不是名次，不当成 1
+    if number is None or not number.is_integer():
+        return None
+    return int(number)
 
 
 def fetch_index_daily_bars(
@@ -164,16 +167,24 @@ def parse_csindex_top10(
     ``rows`` 每项是 ``holding_rank``、``security_code``、``security_name``、``weight_pct``
     （公布的权重，两位小数）、``precise_weight``（未取整的权重）、``industry_name``。
     缺数据日或一条权重都没有时返回 ``None``（官网没有这只指数的数据）。
+    数据日不是 ISO 的写法时抛 ``ValueError``：不让它带着别的样子进库。
     """
     data = payload.get("data")
     if not isinstance(data, dict):
         return None
-    as_of_date = str(data.get("updateDate") or "").strip()[:10]
-    if not as_of_date:
+    raw_date = str(data.get("updateDate") or "").strip()[:10]
+    if not raw_date:
         return None
+    try:
+        as_of_date = date.fromisoformat(raw_date).isoformat()
+    except ValueError as error:
+        raise ValueError(f"csindex top10: bad updateDate {raw_date!r}") from error
 
+    weight_list = data.get("weightList")
+    if not isinstance(weight_list, list):
+        return None
     rows: list[dict[str, Any]] = []
-    for item in data.get("weightList") or []:
+    for item in weight_list:
         if not isinstance(item, dict):
             continue
         rank = _int(item.get("rowNum"))
@@ -210,7 +221,10 @@ def fetch_index_top10(
     code = to_csindex_code(index_code)
     getter = http_get_json or _http_get_json
     payload = getter(f"{base_url.rstrip('/')}{TOP10_PATH.format(code=code)}")
-    # 错误码异常或 success=false 任一即失败（缺 success 字段时仅看 code）
+    if not isinstance(payload, dict):
+        raise RuntimeError("csindex top10 returned a non-object response")
+    # 错误码异常或 success=false 任一即失败（缺 success 字段时仅看 code）。
+    # 报错信息会写进 sync_runs，所以截短，不把整个回包带进去
     if str(payload.get("code")) not in {"200", "0"} or payload.get("success") is False:
-        raise RuntimeError(f"csindex top10 failed: {payload.get('msg') or payload}")
+        raise RuntimeError(f"csindex top10 failed: {str(payload.get('msg') or payload)[:200]}")
     return parse_csindex_top10(payload, index_code)

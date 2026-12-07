@@ -36,9 +36,12 @@ from scheduled_tasks.jobs.sync_index_levels import resolve_session_date
 JOB_NAME = "sync_index_top_holdings"
 SUMMARY_PATH = Path("artifacts/sync_index_top_holdings_summary.json")
 HOLDING_COUNT = 10
-# 整只指数是 100%。十条公布的权重各自保留两位小数，相加最多比真实值多出十个「半个末位」
-WHOLE_INDEX_HUNDREDTHS = 10000
+# 整只指数是 100%。十条公布的权重各自保留两位小数，相加最多比真实值多出十个「半个末位」，也就是 0.05
 TOTAL_SLACK_HUNDREDTHS = HOLDING_COUNT // 2
+SHOWN_SUM_LIMIT = Decimal(10000 + TOTAL_SLACK_HUNDREDTHS) / 100
+TOTAL_SLACK_PERCENT = TOTAL_SLACK_HUNDREDTHS / 100
+# 小数相加的误差：合计正好卡在容差边界上的合法快照，不能被这点误差误拒
+FLOAT_EPSILON = 1e-9
 
 # (指数表里的代码, 来源)。和网站仓库的持仓名单 INDEX_HOLDINGS_CODES 保持一致，
 # 也和闹钟迁移里判断「到齐了」用的名单一致（有测试守着）。
@@ -108,8 +111,13 @@ def fetch_snapshot(index_code: str, source: str) -> dict[str, Any] | None:
     raise RuntimeError(f"unknown source {source} for {index_code}")
 
 
-def _parse_holding(row: dict[str, Any]) -> tuple[int, str, str, float, float | None, str]:
-    """复核官网给的一条：名次 1 到 10、代码和简称不为空、权重大于 0 且不超过 100。"""
+def _parse_holding(
+    row: dict[str, Any],
+) -> tuple[int, str, str, Decimal, float | None, str]:
+    """复核官网给的一条：名次 1 到 10、代码和简称不为空。
+
+    公布的权重按两位小数记下来之后要大于 0 且不超过 100。
+    """
     rank = row["holding_rank"]
     if not isinstance(rank, int) or isinstance(rank, bool) or not 1 <= rank <= HOLDING_COUNT:
         raise ValueError(f"bad holding_rank {rank!r}")
@@ -117,9 +125,10 @@ def _parse_holding(row: dict[str, Any]) -> tuple[int, str, str, float, float | N
     name = tidy_security_name(str(row["security_name"]))
     if not code or not name:
         raise ValueError(f"rank {rank}: empty security code or name")
-    weight = float(row["weight_pct"])
+    # 先按两位小数记成要入库的样子再查：0.004 这样的值查原数能过，到了库里却变成 0.00
+    weight = Decimal(f"{float(row['weight_pct']):.2f}")
     if not 0 < weight <= 100:
-        raise ValueError(f"rank {rank}: weight_pct {weight} out of (0, 100]")
+        raise ValueError(f"rank {rank}: weight_pct {row['weight_pct']} out of (0, 100]")
     precise = row.get("precise_weight")
     if precise is not None:
         precise = float(precise)
@@ -138,7 +147,6 @@ def build_rows(index_code: str, source: str, snapshot: dict[str, Any]) -> list[d
         raise ValueError(f"expected {HOLDING_COUNT} holdings, got {len(rows)}")
 
     by_rank: dict[int, dict[str, Any]] = {}
-    shown_hundredths = 0
     for row in rows:
         rank, code, name, weight, precise, industry = _parse_holding(row)
         if rank in by_rank:
@@ -149,16 +157,32 @@ def build_rows(index_code: str, source: str, snapshot: dict[str, Any]) -> list[d
             "holding_rank": rank,
             "security_code": code,
             "security_name": name,
-            "weight_pct": Decimal(f"{weight:.2f}"),
+            "weight_pct": weight,
             "precise_weight": precise,
             "industry_name": industry or None,
             "source": source,
         }
-        shown_hundredths += round(weight * 100)
-    # 前十合计不可能超过整只指数；超过就是数据写坏了，这一期不写
-    if shown_hundredths > WHOLE_INDEX_HUNDREDTHS + TOTAL_SLACK_HUNDREDTHS:
-        raise ValueError(f"top holdings sum up to {shown_hundredths / 100}%")
-    return [by_rank[rank] for rank in range(1, HOLDING_COUNT + 1)]
+    ordered = [by_rank[rank] for rank in range(1, HOLDING_COUNT + 1)]
+
+    # 名次是按权重从大到小排的：后一名的权重不该比前一名大
+    for earlier, later in zip(ordered, ordered[1:], strict=False):
+        if later["weight_pct"] > earlier["weight_pct"]:
+            raise ValueError(
+                f"rank {later['holding_rank']} outweighs rank {earlier['holding_rank']}"
+            )
+    # 前十合计不可能超过整只指数；超过就是数据写坏了，这一期不写。
+    # 公布的权重按入库的两位小数相加
+    shown = sum(row["weight_pct"] for row in ordered)
+    if shown > SHOWN_SUM_LIMIT:
+        raise ValueError(f"top holdings sum up to {shown}%")
+    # 网站算「前十合计」用的是另一个口径：未取整的权重，没有就用公布的。同样不能超过整只指数
+    site_total = sum(
+        row["precise_weight"] if row["precise_weight"] is not None else float(row["weight_pct"])
+        for row in ordered
+    )
+    if site_total > 100 + TOTAL_SLACK_PERCENT + FLOAT_EPSILON:
+        raise ValueError(f"unrounded top holdings sum up to {site_total:.2f}%")
+    return ordered
 
 
 def sync_index_top_holdings(
