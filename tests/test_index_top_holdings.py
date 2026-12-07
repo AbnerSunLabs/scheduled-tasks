@@ -355,6 +355,25 @@ def test_cnindex_detail_keeps_only_the_latest_date() -> None:
     assert snapshot["rows"][0]["holding_rank"] == 1
 
 
+def test_cnindex_detail_strips_placeholder_weight_and_keeps_a_padded_number() -> None:
+    padded_placeholder = cnindex_row("300750", "宁德时代", " -- ", "工业")
+    assert parse_cnindex_detail({"data": {"rows": [padded_placeholder]}}, "399006.SZ") is None
+
+    padded_number = cnindex_row("300750", "宁德时代", " 12.87 ", "工业")
+    snapshot = parse_cnindex_detail({"data": {"rows": [padded_number]}}, "399006.SZ")
+    assert snapshot is not None
+    assert snapshot["rows"][0]["weight_pct"] == 12.87
+
+
+def test_cnindex_detail_accepts_a_datetime_and_keeps_only_the_date() -> None:
+    # 带时间的 ISO 写法收下来，进库和「到齐」判断都只用日期
+    for raw in ("2026-12-03 00:00:00", "2026-12-03T00:00:00"):
+        row = cnindex_row("300750", "宁德时代", "12.87", "工业", day=raw)
+        snapshot = parse_cnindex_detail({"data": {"rows": [row]}}, "399006.SZ")
+        assert snapshot is not None
+        assert snapshot["as_of_date"] == "2026-12-03"
+
+
 def test_cnindex_detail_returns_none_when_no_row_has_a_weight() -> None:
     placeholders = [cnindex_row("--", "--", "--", "--") for _ in range(20)]
 

@@ -6,7 +6,7 @@
 
 响应 ``data.rows`` 固定是最新一个数据日的 20 行：前 10 行的 ``weight`` 是数字字符串，之后是 ``--``。
 每行有 ``dateStr``（数据日）、``seccode``、``secname``、``trade``（国证行业）。
-回包和上面说的不一样（日期不是 YYYY-MM-DD、有权重却没有代码或简称、权重是别的写法）时报错，
+回包和上面说的不一样（日期不是 ISO 写法、有权重却没有代码或简称、权重是别的写法）时报错，
 不悄悄跳过：跳过一行再顺位往前顶，写进库的名次就是错的。
 """
 
@@ -17,7 +17,7 @@ import ssl
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 import certifi
@@ -65,6 +65,8 @@ def _http_get_json(url: str, *, timeout: float = REQUEST_TIMEOUT_SEC) -> dict[st
 
 def _weight(value: Any, position: int) -> float | None:
     """占位的 ``--``、空值不算权重；别的写不成数字的值说明回包变了，报错。"""
+    if isinstance(value, str):
+        value = value.strip()
     if value == "--" or value is None or value == "":
         return None
     try:
@@ -74,12 +76,28 @@ def _weight(value: Any, position: int) -> float | None:
 
 
 def _date(value: Any, position: int) -> str:
-    """数据日认 ISO 的写法，统一成 ``YYYY-MM-DD``；别的写法报错，不让它带着别的样子进库。"""
+    """数据日认 ISO 的写法，统一成 ``YYYY-MM-DD``。
+
+    纯日期、紧凑的 ``YYYYMMDD``，以及带时间的 ``YYYY-MM-DD HH:MM:SS`` / ``...T...`` 都收，
+    只留下日期。别的写法报错，不让它带着别的样子进库。
+    """
     text = str(value or "").strip()
+    parsed = _parse_iso_date(text)
+    if parsed is None:
+        raise ValueError(f"cnindex row {position}: bad dateStr {text!r}")
+    return parsed.isoformat()
+
+
+def _parse_iso_date(text: str) -> date | None:
+    """能解析成日期就返回，否则 ``None``。带时间的只取日期部分。"""
     try:
-        return date.fromisoformat(text).isoformat()
-    except ValueError as error:
-        raise ValueError(f"cnindex row {position}: bad dateStr {text!r}") from error
+        return date.fromisoformat(text)
+    except ValueError:
+        pass
+    try:
+        return datetime.fromisoformat(text).date()
+    except ValueError:
+        return None
 
 
 def _status(payload: Any) -> str:

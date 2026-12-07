@@ -269,7 +269,7 @@ erDiagram
 
 **RLS：** `index_top_holdings_select_anon` / `index_top_holdings_select_authenticated`（`USING (true)`；由 `20261207_index_top_holdings.sql` 幂等补齐）。
 
-**权限：** `anon`、`authenticated` 只有 SELECT。Supabase 默认把 `public` 下新表的全部表权限给这两个角色，迁移里全部收回、只留 SELECT，和只放读的行级安全是两道防线。写入只走 `sync_index_top_holdings`（`DATABASE_URL` 连接）。
+**权限：** `anon`、`authenticated` 只有 SELECT。Supabase 默认把 `public` 下新表的全部表权限给这两个角色，迁移里全部收回、只留 SELECT，和只放读的行级安全是两道防线。收回和重新授予写在同一个语句块里，重跑迁移不会出现短暂读不到的空档。写入只走 `sync_index_top_holdings`（`DATABASE_URL` 连接）。
 
 **闹钟：** `migrations/20261207_dispatch_index_top_holdings_from_db.sql`，工作日北京时间 20:30 / 21:30 / 22:30 拿当天的，08:30 补前一工作日的那一期；16 只指数这一天的十行到齐后不再叫。
 

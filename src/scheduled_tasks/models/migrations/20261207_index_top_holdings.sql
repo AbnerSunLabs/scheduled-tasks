@@ -73,6 +73,10 @@ end $$;
 
 -- Supabase 默认把 public 下新表的全部表权限给 anon 和 authenticated。这张表对它们只读：
 -- 全部收回，只留 SELECT。和上面只放读的行级安全是两道防线，哪怕哪天行级安全被关掉，匿名也写不进来。
+-- 两条放在同一个语句块里：用 psql 逐条执行时一次提交，重跑不会出现短暂读不到的空档。
 -- 写入只走 DATABASE_URL 连接（postgres 角色），不受影响。
-revoke all on public.index_top_holdings from anon, authenticated;
-grant select on public.index_top_holdings to anon, authenticated;
+do $$
+begin
+  revoke all on public.index_top_holdings from anon, authenticated;
+  grant select on public.index_top_holdings to anon, authenticated;
+end $$;
