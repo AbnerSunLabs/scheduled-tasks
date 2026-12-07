@@ -1,0 +1,43 @@
+.github/workflows/sync-index-top-holdings.yml
+  s_35a25650deb6bd::t_819eb2eeacb0d2 1-57
+README.md
+  s_35a25650deb6bd::t_3e117f8a31b38d 43-52,72,128-140,154-156,168-174
+doc/supabase-schema.md
+  s_35a25650deb6bd::t_921c90c6fe7032 20,33,236-264,441-444,559-567
+src/scheduled_tasks/db.py
+  s_35a25650deb6bd::t_4ded06dcadee27 699-733
+src/scheduled_tasks/etf/cnindex_client.py
+  s_35a25650deb6bd::t_a6106c31dba457 1-137
+src/scheduled_tasks/etf/csindex_client.py
+  s_35a25650deb6bd::t_2bc1458706bac7 1,8-12,82-86,153-216
+src/scheduled_tasks/jobs/sync_index_top_holdings.py
+  s_35a25650deb6bd::t_4bd23ee9051cf4 1-274
+src/scheduled_tasks/models/migrations/20261207_dispatch_index_top_holdings_from_db.sql
+  s_35a25650deb6bd::t_a136a3c5d7f287 1-112
+src/scheduled_tasks/models/migrations/20261207_index_top_holdings.sql
+  s_35a25650deb6bd::t_68224a58bb6e72 1-77
+src/scheduled_tasks/models/schema.sql
+  s_35a25650deb6bd::t_610cabd908d724 134-162
+tests/fixtures/cnindex_sample_detail_399006.json
+  s_35a25650deb6bd::t_9e40766670bc9f 1-186
+tests/fixtures/csindex_top10_000905.json
+  s_35a25650deb6bd::t_e8de36312e5431 1
+tests/test_index_top_holdings.py
+  s_35a25650deb6bd::t_9e74625e86cf69 1-571
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "34ae9d4f70cb47c71e95a0b819e6c3669caeb825",
+  "prompts": {},
+  "sessions": {
+    "s_35a25650deb6bd": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_35a25650deb6bd",
+        "model": "unknown"
+      },
+      "human_author": "AbnerSun <sunyujiejohn@sina.com>"
+    }
+  }
+}
