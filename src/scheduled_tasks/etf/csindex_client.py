@@ -1,10 +1,15 @@
-"""中证指数官网行情 — 官网校验源，非主写。
+"""中证指数官网 — 指数日 OHLC（官网校验源）与前十大权重（主写 ``index_top_holdings``）。
 
 接口（非公开 SLA，可能改版）：
 ``GET https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode=399989&startDate=YYYYMMDD&endDate=YYYYMMDD``
 
 响应 ``data[]`` 含 open/high/low/close；字段 ``peg`` 数值量级为市盈率（非传统 PEG），
 本模块映射为 ``current_pe_ttm``。
+
+``GET https://www.csindex.com.cn/csindex-home/index/weight/top10new/{indexCode}``
+
+响应 ``data`` 含 ``updateDate``（数据日）、``top10Sum``、``weightList``（十大权重，每项带
+``preciseWeight`` 未取整权重和 ``cics2ndName`` 行业），见 :func:`fetch_index_top10`。
 """
 
 from __future__ import annotations
@@ -74,6 +79,11 @@ def _num(value: Any) -> float | None:
         return None
 
 
+def _int(value: Any) -> int | None:
+    number = _num(value)
+    return int(number) if number is not None else None
+
+
 def fetch_index_daily_bars(
     index_code: str,
     *,
@@ -140,3 +150,67 @@ def fetch_index_window(
     return fetch_index_daily_bars(
         index_code, start=start, end=end, http_get_json=http_get_json
     )
+
+
+TOP10_PATH = "/csindex-home/index/weight/top10new/{code}"
+
+
+def parse_csindex_top10(
+    payload: dict[str, Any],
+    index_code: str,
+) -> dict[str, Any] | None:
+    """从十大权重的回包里取出 ``{"as_of_date", "rows"}``。
+
+    ``rows`` 每项是 ``holding_rank``、``security_code``、``security_name``、``weight_pct``
+    （公布的权重，两位小数）、``precise_weight``（未取整的权重）、``industry_name``。
+    缺数据日或一条权重都没有时返回 ``None``（官网没有这只指数的数据）。
+    """
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+    as_of_date = str(data.get("updateDate") or "").strip()[:10]
+    if not as_of_date:
+        return None
+
+    rows: list[dict[str, Any]] = []
+    for item in data.get("weightList") or []:
+        if not isinstance(item, dict):
+            continue
+        rank = _int(item.get("rowNum"))
+        security_code = str(item.get("securityCode") or "").strip()
+        security_name = str(item.get("securityName") or "").strip()
+        weight = _num(item.get("weight"))
+        if rank is None or not security_code or not security_name or weight is None:
+            continue
+        rows.append(
+            {
+                "holding_rank": rank,
+                "security_code": security_code,
+                "security_name": security_name,
+                "weight_pct": weight,
+                "precise_weight": _num(item.get("preciseWeight")),
+                "industry_name": str(item.get("cics2ndName") or "").strip(),
+            }
+        )
+    if not rows:
+        return None
+    return {"index_code": index_code.strip().upper(), "as_of_date": as_of_date, "rows": rows}
+
+
+def fetch_index_top10(
+    index_code: str,
+    *,
+    http_get_json: Callable[[str], dict[str, Any]] | None = None,
+    base_url: str = DEFAULT_BASE,
+) -> dict[str, Any] | None:
+    """拉取一只指数的前十大权重（官网只给最新一期）。
+
+    ``index_code`` 用带后缀的写法，如 ``000905.SH``。
+    """
+    code = to_csindex_code(index_code)
+    getter = http_get_json or _http_get_json
+    payload = getter(f"{base_url.rstrip('/')}{TOP10_PATH.format(code=code)}")
+    # 错误码异常或 success=false 任一即失败（缺 success 字段时仅看 code）
+    if str(payload.get("code")) not in {"200", "0"} or payload.get("success") is False:
+        raise RuntimeError(f"csindex top10 failed: {payload.get('msg') or payload}")
+    return parse_csindex_top10(payload, index_code)

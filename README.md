@@ -40,6 +40,16 @@ GitHub Actions 定时任务：将 **Yahoo Finance（yfinance）** ETF 日 K、�
 - 入口：`python -m scheduled_tasks.jobs.sync_index_levels`。
 - 闹钟在数据库里：工作日北京时间 19:30、20:30、21:30 叫醒 `Sync index levels`，并写上当天日期。这一天的中证500收盘已经在库里就不再叫。手点运行可以不填日期。
 
+### 指数前十大持仓
+
+- 中证官网 `weight/top10new` 14 只：中证500 `000905.SH`、中证红利 `000922.SH`、中证医疗 `399989.SZ`、全指医药 `000991.SH`、全指消费 `000990.SH`、内地消费 `000942.SH`、中证细分食品饮料 `000815.SH`、中证传媒 `399971.SZ`、全指信息 `000993.SH`、证券公司 `399975.SZ`、中证红利低波动100 `930955.CSI`、沪深300 `000300.SH`、中证1000 `000852.SH`、中证A500 `000510.SH`。
+- 国证官网 `sample-detail/detail` 2 只：创业板指 `399006.SZ`、创业板R `399606.SZ`（两者成分相同）。
+- 每只指数每个数据日十行写进 `index_top_holdings`，数据日用官网给出的那一天。官网只给最新一期，当天晚上没拿到的那一期事后补不回来。
+- 名单在 `src/scheduled_tasks/jobs/sync_index_top_holdings.py` 的 `INDEX_HOLDING_SPECS`，和网站仓库（stock-charts）的持仓名单一致；加一只、减一只时两个仓库一起改。恒生、标普的官网不给权重，不在名单里。
+- 写入前复核：正好十条、名次 1 到 10 各一条、权重都大于 0 且不超过 100%、合计不超过 100%（留舍入误差），通过了才整批替换这只指数这个数据日的十行。单只失败只回滚这一只。
+- 入口：`python -m scheduled_tasks.jobs.sync_index_top_holdings`。不带 `SESSION_DATE`（手点运行）时，官网最新的一期写进去就算完成。
+- 闹钟在数据库里：工作日北京时间 20:30、21:30、22:30 拿当天的，16 只这一天的十行都到齐了就不再叫；次日 08:30 再补一回前一个工作日的那一期，由闹钟把那一天写进日期，休市由闸门跳过。官网还没换到那一天的，这一档算没完成，下一档再试。
+
 ### 场外基金单位净值
 
 - 当前同步 `004752`（广发中证传媒ETF联接A）、`502010`（易方达中证全指证券公司指数(LOF)A）、`022424`（广发中证A500ETF联接A）和 `162412`（华宝医疗ETF联接A）。
@@ -59,7 +69,7 @@ GitHub Actions 定时任务：将 **Yahoo Finance（yfinance）** ETF 日 K、�
 - 下线账本 12 表：`20260820_drop_cockpit_ledger.sql`（跑完 20260710 后必须再跑，避免空表被重建）
 - 下线汇率：`20260721_drop_fx_rates.sql`
 
-成功/失败均通过 **Bark** 推送（`BARK_KEY`）；无邮箱通知 step。
+带通知步骤的工作流（ETF 日 K、指数估值、官网双源校验）成功/失败均通过 **Bark** 推送（`BARK_KEY`）；由数据库闹钟直接叫醒的工作流（指数收盘、基金净值、指数前十大持仓）没有通知步骤，结果看 `sync_runs`。无邮箱通知 step。
 
 > 说明：`sync_runs.index_codes` 为历史命名遗留，语义为「本 run 涉及的标的代码」。
 
@@ -115,6 +125,19 @@ python3 -m scheduled_tasks.jobs.sync_etf_kline_yfinance \
   --mode=full --codes=159915,563360
 ```
 
+7. **指数前十大持仓**（两份迁移，先后有讲究）：
+
+```bash
+# 建表 + 公开读 RLS（幂等）。网站（stock-charts）上线前必须先跑这一份
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -f src/scheduled_tasks/models/migrations/20261207_index_top_holdings.sql
+# 闹钟。要等 sync-index-top-holdings.yml 合并进 main 之后再跑：闹钟叫的是主干上的工作流
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -f src/scheduled_tasks/models/migrations/20261207_dispatch_index_top_holdings_from_db.sql
+# 回填一次官网当前的一期
+python3 -m scheduled_tasks.jobs.sync_index_top_holdings
+```
+
 ## 本地运行
 
 ```bash
@@ -128,6 +151,9 @@ python3 -m scheduled_tasks.jobs.sync_etf_kline_yfinance --mode=incremental
 python3 -m scheduled_tasks.jobs.sync_hongsehuojian_fill_validate \
   --mode=valuation-only --etf-code=510300 --index-code=000300.SH
 
+# 指数前十大持仓（不带日期：写官网最新的一期）
+python3 -m scheduled_tasks.jobs.sync_index_top_holdings
+
 # 官网校验
 python3 -m scheduled_tasks.jobs.sync_official_cross_check --from-pool
 ```
@@ -139,4 +165,11 @@ select trade_date, current_pe_ttm from index_valuation where tracking_index_code
 select max(trade_date), count(*) filter (where pe_ttm is not null)
 from index_daily_metrics where index_code = '000300.SH';
 select to_regclass('public.fx_rates');  -- 期望 null
+
+-- 指数前十大持仓：每个数据日应是 16 只 × 10 行
+select as_of_date, count(distinct index_code) as indices, count(*) as rows
+from index_top_holdings
+group by as_of_date
+order by as_of_date desc
+limit 10;
 ```

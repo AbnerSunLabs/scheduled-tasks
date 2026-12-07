@@ -131,6 +131,35 @@ create table if not exists fund_nav_daily (
 create index if not exists fund_nav_daily_nav_date_idx
   on fund_nav_daily (nav_date desc);
 
+-- 指数前十大持仓。主写：sync_index_top_holdings（一只指数一个数据日整批替换）。页面只读。
+-- 当前 16 只：中证官网 14 只、国证官网 2 只。列注释与公开读 RLS 见 migrations/20261207_index_top_holdings.sql。
+create table if not exists index_top_holdings (
+  index_code text not null references indices(code) on delete cascade,
+  as_of_date date not null,
+  holding_rank smallint not null,
+  security_code text not null,
+  security_name text not null,
+  weight_pct numeric(6,2) not null,
+  precise_weight double precision,
+  industry_name text,
+  source text not null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (index_code, as_of_date, holding_rank),
+  constraint index_top_holdings_rank_range check (holding_rank between 1 and 10),
+  constraint index_top_holdings_weight_positive check (weight_pct > 0),
+  constraint index_top_holdings_weight_cap check (weight_pct <= 100),
+  constraint index_top_holdings_precise_weight_range check (
+    precise_weight is null or (precise_weight > 0 and precise_weight <= 100)
+  ),
+  constraint index_top_holdings_source_known check (source in ('csindex', 'cnindex')),
+  constraint index_top_holdings_code_not_blank check (length(btrim(security_code)) > 0),
+  constraint index_top_holdings_name_not_blank check (length(btrim(security_name)) > 0)
+);
+
+create index if not exists idx_index_top_holdings_latest
+  on index_top_holdings (index_code, as_of_date desc, holding_rank asc);
+
 create table if not exists index_valuation (
   tracking_index_code text primary key,
   trade_date date not null,

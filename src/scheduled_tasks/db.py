@@ -696,3 +696,38 @@ def upsert_fund_nav_daily(
             values,
         )
     return len(values)
+
+
+def replace_index_top_holdings(
+    conn: Connection[dict[str, Any]],
+    index_code: str,
+    as_of_date: str,
+    rows: Iterable[dict[str, Any]],
+) -> int:
+    """一只指数一个数据日的十大权重整批替换：先删后写。
+
+    删和写在同一个事务里，提交、回滚由调用方做。网站按「最新一个数据日取十行」来读，
+    只写进去一部分的话会把前一天的行带出来，所以这一批要么全在、要么全不在。
+    """
+    values = list(rows)
+    with conn.cursor() as cur:
+        cur.execute(
+            "delete from public.index_top_holdings where index_code = %s and as_of_date = %s",
+            (index_code, as_of_date),
+        )
+        if not values:
+            return 0
+        cur.executemany(
+            """
+            insert into public.index_top_holdings (
+              index_code, as_of_date, holding_rank, security_code, security_name,
+              weight_pct, precise_weight, industry_name, source, created_at, updated_at
+            ) values (
+              %(index_code)s, %(as_of_date)s, %(holding_rank)s, %(security_code)s,
+              %(security_name)s, %(weight_pct)s, %(precise_weight)s, %(industry_name)s,
+              %(source)s, now(), now()
+            )
+            """,
+            values,
+        )
+    return len(values)

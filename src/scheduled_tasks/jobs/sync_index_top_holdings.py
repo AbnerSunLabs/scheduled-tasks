@@ -1,0 +1,274 @@
+"""把跟踪指数的前十大权重写入 index_top_holdings。中证官网 14 只，国证官网 2 只。
+
+网站（stock-charts）只读这张表画「前十大持仓」。官网只给最新一期，漏掉的那一天事后补不回来，
+所以每个交易日晚上由数据库闹钟叫几遍，第二天早上再补一回。要哪一天的日期由闹钟
+按时间戳算好、随 SESSION_DATE 传进来：当晚是当天，早上是前一个工作日。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from scheduled_tasks.config import load_settings
+from scheduled_tasks.db import connect, create_sync_run, finish_sync_run, replace_index_top_holdings
+from scheduled_tasks.etf.cnindex_client import (
+    PRICE_SOURCE as CNINDEX_PRICE_SOURCE,
+)
+from scheduled_tasks.etf.cnindex_client import (
+    fetch_index_top10 as fetch_cnindex_top10,
+)
+from scheduled_tasks.etf.csindex_client import (
+    PRICE_SOURCE as CSINDEX_PRICE_SOURCE,
+)
+from scheduled_tasks.etf.csindex_client import (
+    fetch_index_top10 as fetch_csindex_top10,
+)
+from scheduled_tasks.jobs.sync_index_levels import resolve_session_date
+
+JOB_NAME = "sync_index_top_holdings"
+SUMMARY_PATH = Path("artifacts/sync_index_top_holdings_summary.json")
+HOLDING_COUNT = 10
+# 整只指数是 100%。十条公布的权重各自保留两位小数，相加最多比真实值多出十个「半个末位」
+WHOLE_INDEX_HUNDREDTHS = 10000
+TOTAL_SLACK_HUNDREDTHS = HOLDING_COUNT // 2
+
+# (指数表里的代码, 来源)。和网站仓库的持仓名单 INDEX_HOLDINGS_CODES 保持一致，
+# 也和闹钟迁移里判断「到齐了」用的名单一致（有测试守着）。
+INDEX_HOLDING_SPECS: tuple[tuple[str, str], ...] = (
+    ("000905.SH", CSINDEX_PRICE_SOURCE),
+    ("000922.SH", CSINDEX_PRICE_SOURCE),
+    ("399989.SZ", CSINDEX_PRICE_SOURCE),
+    ("000991.SH", CSINDEX_PRICE_SOURCE),
+    ("000990.SH", CSINDEX_PRICE_SOURCE),
+    ("000942.SH", CSINDEX_PRICE_SOURCE),
+    ("000815.SH", CSINDEX_PRICE_SOURCE),
+    ("399971.SZ", CSINDEX_PRICE_SOURCE),
+    ("000993.SH", CSINDEX_PRICE_SOURCE),
+    ("399975.SZ", CSINDEX_PRICE_SOURCE),
+    ("930955.CSI", CSINDEX_PRICE_SOURCE),
+    # 创业板指、创业板R 不在中证官网的样本里，走国证官网
+    ("399006.SZ", CNINDEX_PRICE_SOURCE),
+    ("399606.SZ", CNINDEX_PRICE_SOURCE),
+    ("000300.SH", CSINDEX_PRICE_SOURCE),
+    ("000852.SH", CSINDEX_PRICE_SOURCE),
+    ("000510.SH", CSINDEX_PRICE_SOURCE),
+)
+
+# 交易所简称里用来对齐的空格，如「五 粮 液」
+_ALIGNMENT_SPACE_RE = re.compile(r"(?<=[㐀-鿿])\s+(?=[㐀-鿿])")
+
+
+@dataclass
+class SyncSummary:
+    status: str = "success"
+    run_id: int | None = None
+    success_codes: list[str] = field(default_factory=list)
+    failure_codes: list[str] = field(default_factory=list)
+    errors: list[dict[str, str]] = field(default_factory=list)
+    row_counts: dict[str, int] = field(default_factory=dict)
+    as_of_dates: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "job": JOB_NAME,
+            "status": self.status,
+            "run_id": self.run_id,
+            "success_codes": self.success_codes,
+            "failure_codes": self.failure_codes,
+            "errors": self.errors,
+            "row_counts": self.row_counts,
+            "as_of_dates": self.as_of_dates,
+        }
+
+
+def tidy_security_name(name: str) -> str:
+    """去掉交易所简称里用来对齐的空格；除此之外原样保留。"""
+    return _ALIGNMENT_SPACE_RE.sub("", name.strip())
+
+
+def covers_session(snapshot: dict[str, Any] | None, session_day: date) -> bool:
+    """官网这一期的数据日是不是闹钟要的那一天。"""
+    return snapshot is not None and snapshot["as_of_date"] == session_day.isoformat()
+
+
+def fetch_snapshot(index_code: str, source: str) -> dict[str, Any] | None:
+    """去对应的官网拿这一期十大权重。"""
+    if source == CSINDEX_PRICE_SOURCE:
+        return fetch_csindex_top10(index_code)
+    if source == CNINDEX_PRICE_SOURCE:
+        return fetch_cnindex_top10(index_code)
+    raise RuntimeError(f"unknown source {source} for {index_code}")
+
+
+def _parse_holding(row: dict[str, Any]) -> tuple[int, str, str, float, float | None, str]:
+    """复核官网给的一条：名次 1 到 10、代码和简称不为空、权重大于 0 且不超过 100。"""
+    rank = row["holding_rank"]
+    if not isinstance(rank, int) or isinstance(rank, bool) or not 1 <= rank <= HOLDING_COUNT:
+        raise ValueError(f"bad holding_rank {rank!r}")
+    code = str(row["security_code"]).strip()
+    name = tidy_security_name(str(row["security_name"]))
+    if not code or not name:
+        raise ValueError(f"rank {rank}: empty security code or name")
+    weight = float(row["weight_pct"])
+    if not 0 < weight <= 100:
+        raise ValueError(f"rank {rank}: weight_pct {weight} out of (0, 100]")
+    precise = row.get("precise_weight")
+    if precise is not None:
+        precise = float(precise)
+        if not 0 < precise <= 100:
+            raise ValueError(f"rank {rank}: precise_weight {precise} out of (0, 100]")
+    return rank, code, name, weight, precise, str(row.get("industry_name") or "").strip()
+
+
+def build_rows(index_code: str, source: str, snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    """把官网的一期十大权重复核成要写入的十行。不是完整、自洽的十条就抛 ValueError。
+
+    十条、名次各在 1 到 10 之内、不重复，三条合起来名次必然正好是 1 到 10 各一条。
+    """
+    rows = list(snapshot["rows"])
+    if len(rows) != HOLDING_COUNT:
+        raise ValueError(f"expected {HOLDING_COUNT} holdings, got {len(rows)}")
+
+    by_rank: dict[int, dict[str, Any]] = {}
+    shown_hundredths = 0
+    for row in rows:
+        rank, code, name, weight, precise, industry = _parse_holding(row)
+        if rank in by_rank:
+            raise ValueError(f"duplicate holding_rank {rank}")
+        by_rank[rank] = {
+            "index_code": index_code,
+            "as_of_date": snapshot["as_of_date"],
+            "holding_rank": rank,
+            "security_code": code,
+            "security_name": name,
+            "weight_pct": Decimal(f"{weight:.2f}"),
+            "precise_weight": precise,
+            "industry_name": industry or None,
+            "source": source,
+        }
+        shown_hundredths += round(weight * 100)
+    # 前十合计不可能超过整只指数；超过就是数据写坏了，这一期不写
+    if shown_hundredths > WHOLE_INDEX_HUNDREDTHS + TOTAL_SLACK_HUNDREDTHS:
+        raise ValueError(f"top holdings sum up to {shown_hundredths / 100}%")
+    return [by_rank[rank] for rank in range(1, HOLDING_COUNT + 1)]
+
+
+def sync_index_top_holdings(
+    conn: Any,
+    *,
+    session_day: date,
+    require_session: bool,
+    fetch: Callable[[str, str], dict[str, Any] | None] = fetch_snapshot,
+) -> SyncSummary:
+    """逐只取、逐只写。单只失败只回滚这一只。
+
+    ``require_session`` 为真（闹钟带着日期叫的）：官网这一期的数据日不是那一天就算没完成，
+    留给下一档再试。为假（手点运行、回填）：官网最新的一期写进去就算完成。
+    """
+    summary = SyncSummary()
+    for index_code, source in INDEX_HOLDING_SPECS:
+        try:
+            snapshot = fetch(index_code, source)
+            if snapshot is None:
+                raise RuntimeError(f"{source} returned no top holdings for {index_code}")
+            rows = build_rows(index_code, source, snapshot)
+            written = replace_index_top_holdings(conn, index_code, snapshot["as_of_date"], rows)
+            conn.commit()
+            summary.row_counts[index_code] = written
+            summary.as_of_dates[index_code] = snapshot["as_of_date"]
+            if require_session and not covers_session(snapshot, session_day):
+                _mark_missing(summary, index_code, session_day, snapshot["as_of_date"])
+            else:
+                summary.success_codes.append(index_code)
+        except Exception as exc:  # noqa: BLE001 — 单只失败只回滚这一只
+            conn.rollback()
+            summary.failure_codes.append(index_code)
+            summary.errors.append({"index_code": index_code, "error": str(exc)})
+    _set_status(summary)
+    return summary
+
+
+def _mark_missing(
+    summary: SyncSummary,
+    index_code: str,
+    session_day: date,
+    as_of_date: str,
+) -> None:
+    summary.failure_codes.append(index_code)
+    summary.errors.append(
+        {
+            "index_code": index_code,
+            "error": (
+                f"top holdings for {session_day.isoformat()} are not published yet "
+                f"(latest is {as_of_date})"
+            ),
+        }
+    )
+
+
+def _set_status(summary: SyncSummary) -> None:
+    if summary.failure_codes and summary.success_codes:
+        summary.status = "partial"
+    elif summary.failure_codes:
+        summary.status = "failed"
+
+
+def run() -> SyncSummary:
+    settings = load_settings()
+    raw_session_date = (os.environ.get("SESSION_DATE") or "").strip()
+    session_day = resolve_session_date(raw_session_date)
+    conn = connect(settings.database_url)
+    summary = SyncSummary()
+    try:
+        run_id = create_sync_run(
+            conn,
+            JOB_NAME,
+            tuple(code for code, _ in INDEX_HOLDING_SPECS),
+            meta={
+                "session_date": session_day.isoformat(),
+                "require_session": bool(raw_session_date),
+                "index_count": len(INDEX_HOLDING_SPECS),
+            },
+        )
+        summary = sync_index_top_holdings(
+            conn,
+            session_day=session_day,
+            require_session=bool(raw_session_date),
+        )
+        summary.run_id = run_id
+        finish_sync_run(
+            conn,
+            run_id,
+            success_codes=summary.success_codes,
+            failures=summary.errors,
+            meta=summary.to_dict(),
+        )
+    finally:
+        conn.close()
+        SUMMARY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        SUMMARY_PATH.write_text(
+            json.dumps(summary.to_dict(), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    return summary
+
+
+def main(_argv: list[str] | None = None) -> int:
+    summary = run()
+    print(
+        f"{JOB_NAME} status={summary.status} "
+        f"success={len(summary.success_codes)} failed={len(summary.failure_codes)}"
+    )
+    return 0 if summary.status == "success" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

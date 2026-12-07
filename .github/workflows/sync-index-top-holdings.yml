@@ -1,0 +1,57 @@
+name: Sync index top holdings
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_date:
+        description: "要拿哪一天的十大权重 YYYY-MM-DD。数据库闹钟会写上；手点运行可以留空（写官网最新的一期）。"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sync-index-top-holdings:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: sync-index-top-holdings
+      cancel-in-progress: false
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Validate required configuration
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::Missing GitHub Secret: DATABASE_URL"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: python -m pip install -e .
+
+      # 带日期才查交易日（休市跳过）。手点运行留空时放行，写官网最新的一期。
+      - name: Check A-share trading day
+        id: gate
+        uses: ./.github/actions/check-ashare-trading-day
+        with:
+          enabled: ${{ inputs.session_date != '' }}
+          date: ${{ inputs.session_date }}
+
+      - name: Sync index top holdings
+        if: steps.gate.outputs.should_run == 'true'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SESSION_DATE: ${{ inputs.session_date }}
+        run: python -m scheduled_tasks.jobs.sync_index_top_holdings

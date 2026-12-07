@@ -17,6 +17,7 @@ RLS：
 - 已授权共享只读（`authenticated` SELECT；job 经 `DATABASE_URL` 写入）：`etf_daily`、`etf_pool`、`indices`。
 - 指数仪表盘公开读：`20260718_index_market_anon_read.sql` 为 `index_valuation`、`index_industry_weights`、`etf_daily`、`etf_pool`、`indices` 补 `anon` + `authenticated` SELECT policy（幂等）。
 - `index_daily_metrics`：`20260721_add_index_daily_metrics.sql` 补 `anon`/`authenticated` SELECT（与 Live policy 同名）；`indices` 上仍保留历史 policy `Allow public read indices`（与 `indices_select_*` 并存，效果均为公开 SELECT）。
+- `index_top_holdings`：`20261207_index_top_holdings.sql` 补 `anon`/`authenticated` SELECT，并收回 Supabase 默认给它们的写权限；写入只走 `sync_index_top_holdings`。
 - `schema.sql` 本身不含完整 RLS；已有库请执行 `20260710_cockpit_ledger_and_fx_rates.sql`，**紧接着** `20260820_drop_cockpit_ledger.sql`，并补跑 `20260718_etf_pool_authenticated_read.sql`、`20260718_index_market_anon_read.sql` 与 `20260721_add_index_daily_metrics.sql`。
 
 > 已有库若仍为 `etf_grid_*` 旧名，请先执行：
@@ -29,6 +30,7 @@ RLS：
 | 表   | `indices`                | 指数元数据（Live 另有估值可用性状态列）              | 红色火箭可 ensure 单行                             |
 | 表   | `index_daily_metrics`    | 指数日指标（收盘点位 / PE TTM / PB）                 | 红色火箭写估值；`sync_index_levels` 写跟踪指数收盘 |
 | 表   | `index_industry_weights` | 指数行业权重（申万分级）                             | **红色火箭主写**                                   |
+| 表   | `index_top_holdings`     | 指数前十大持仓（每只指数每个数据日十行，当前 16 只） | **主写** `sync_index_top_holdings`                 |
 | 表   | `sync_runs`              | 同步任务执行记录（含 `meta`）                        | **写入**                                           |
 | 表   | `etf_pool`               | ETF 当前池（PK=`etf_code`，非历史快照）              | **只读**                                           |
 | 表   | `etf_daily`              | ETF 日行情（OHLC + volume + 前/后复权 + 来源）       | **主写**                                           |
@@ -231,6 +233,35 @@ erDiagram
 
 写入：红色火箭按指数 **删旧写新**（最新一期 sw1/sw2/sw3）。
 
+### `index_top_holdings` — 指数前十大持仓
+
+> DDL 见 `schema.sql` 与 `migrations/20261207_index_top_holdings.sql`（后者另补公开读 RLS）。
+> 每只指数每个数据日十行；当前 16 只：中证官网 14 只、国证官网 2 只。名单在 `sync_index_top_holdings.py` 的 `INDEX_HOLDING_SPECS`。
+
+| 列名 | 类型 | 约束 | 说明 |
+| --- | --- | --- | --- |
+| `index_code` | `text` | **PK**；FK → `indices.code` CASCADE | 指数代码，带交易所后缀 |
+| `as_of_date` | `date` | **PK** | 数据日：官网给出的日期，不用运行当天冒充 |
+| `holding_rank` | `smallint` | **PK**；CHECK `1` 到 `10` | 名次 |
+| `security_code` | `text` | NOT NULL；非空白 | 证券代码 |
+| `security_name` | `text` | NOT NULL；非空白 | 证券简称，已去掉交易所用来对齐的空格 |
+| `weight_pct` | `numeric(6,2)` | NOT NULL；CHECK `(0, 100]` | 官网公布的权重（%），两位小数 |
+| `precise_weight` | `double precision` | 可空；CHECK `(0, 100]` 或 null | 中证给的未取整权重（%），用来算前十合计；国证为空 |
+| `industry_name` | `text` | 可空 | 官网给出的行业 |
+| `source` | `text` | NOT NULL；CHECK ∈ `csindex` / `cnindex` | 写入来源 |
+| `created_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | 首次写入时间 |
+| `updated_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | 最近写入时间 |
+
+**索引：** `idx_index_top_holdings_latest`：`(index_code, as_of_date DESC, holding_rank ASC)`，对应网站「一只指数最新一个数据日的十行」的读法。
+
+**写入：** `sync_index_top_holdings` 按指数、按数据日 **删旧写新**，十行在同一个事务里。网站把不足十行的最新一天当作没有数据，所以不能只写一部分。
+
+**RLS：** `index_top_holdings_select_anon` / `index_top_holdings_select_authenticated`（`USING (true)`；由 `20261207_index_top_holdings.sql` 幂等补齐）。
+
+**权限：** `anon`、`authenticated` 只有 SELECT。Supabase 默认把 `public` 下新表的全部表权限给这两个角色，迁移里把 INSERT / UPDATE / DELETE / TRUNCATE 收了回来，和只放读的行级安全是两道防线。写入只走 `sync_index_top_holdings`（`DATABASE_URL` 连接）。
+
+**闹钟：** `migrations/20261207_dispatch_index_top_holdings_from_db.sql`，工作日北京时间 20:30 / 21:30 / 22:30 拿当天的，08:30 补前一工作日的那一期；16 只指数这一天的十行到齐后不再叫。
+
 ### 视图 `index_latest_snapshot`
 
 按 `indices.display_order` 输出估值快照。**当前定义仍未读取 `index_daily_metrics`**，故收盘相关列恒为 null。
@@ -407,6 +438,10 @@ psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260718_etf_pool_
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260721_add_index_daily_metrics.sql
 # 网格计算器保存表（新库与已有库均需；与账本 drop 独立）
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260807_grid_strategies.sql
+# 指数前十大持仓表 + 公开读 RLS（幂等；新库若已跑最新 schema.sql 仍建议执行以补 RLS）
+psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20261207_index_top_holdings.sql
+# 指数前十大持仓的闹钟（要等 sync-index-top-holdings.yml 合并进 main 之后再跑：闹钟叫的是主干上的工作流）
+psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20261207_dispatch_index_top_holdings_from_db.sql
 # 下线汇率表（幂等；Live 若已 drop 则为 no-op）
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260721_drop_fx_rates.sql
 
@@ -519,6 +554,15 @@ limit 30;
 ```sql
 -- fx_rates 已下线；确认表不存在
 select to_regclass('public.fx_rates');  -- 期望 null
+```
+
+```sql
+-- 指数前十大持仓：每个数据日应是 16 只 × 10 行；哪一天不满就是哪几只还没拿到
+select as_of_date, count(distinct index_code) as indices, count(*) as rows
+from index_top_holdings
+group by as_of_date
+order by as_of_date desc
+limit 10;
 ```
 
 ```sql
