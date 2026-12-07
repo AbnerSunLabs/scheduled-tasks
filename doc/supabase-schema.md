@@ -17,7 +17,7 @@ RLS：
 - 已授权共享只读（`authenticated` SELECT；job 经 `DATABASE_URL` 写入）：`etf_daily`、`etf_pool`、`indices`。
 - 指数仪表盘公开读：`20260718_index_market_anon_read.sql` 为 `index_valuation`、`index_industry_weights`、`etf_daily`、`etf_pool`、`indices` 补 `anon` + `authenticated` SELECT policy（幂等）。
 - `index_daily_metrics`：`20260721_add_index_daily_metrics.sql` 补 `anon`/`authenticated` SELECT（与 Live policy 同名）；`indices` 上仍保留历史 policy `Allow public read indices`（与 `indices_select_*` 并存，效果均为公开 SELECT）。
-- `index_top_holdings`：`20261207_index_top_holdings.sql` 补 `anon`/`authenticated` SELECT，并收回 Supabase 默认给它们的写权限；写入只走 `sync_index_top_holdings`。
+- `index_top_holdings`：`20261207_index_top_holdings.sql` 补 `anon`/`authenticated` SELECT，并把 Supabase 默认给它们的其余表权限全部收回；写入只走 `sync_index_top_holdings`。
 - `schema.sql` 本身不含完整 RLS；已有库请执行 `20260710_cockpit_ledger_and_fx_rates.sql`，**紧接着** `20260820_drop_cockpit_ledger.sql`，并补跑 `20260718_etf_pool_authenticated_read.sql`、`20260718_index_market_anon_read.sql` 与 `20260721_add_index_daily_metrics.sql`。
 
 > 已有库若仍为 `etf_grid_*` 旧名，请先执行：
@@ -258,7 +258,7 @@ erDiagram
 
 **RLS：** `index_top_holdings_select_anon` / `index_top_holdings_select_authenticated`（`USING (true)`；由 `20261207_index_top_holdings.sql` 幂等补齐）。
 
-**权限：** `anon`、`authenticated` 只有 SELECT。Supabase 默认把 `public` 下新表的全部表权限给这两个角色，迁移里把 INSERT / UPDATE / DELETE / TRUNCATE 收了回来，和只放读的行级安全是两道防线。写入只走 `sync_index_top_holdings`（`DATABASE_URL` 连接）。
+**权限：** `anon`、`authenticated` 只有 SELECT。Supabase 默认把 `public` 下新表的全部表权限给这两个角色，迁移里全部收回、只留 SELECT，和只放读的行级安全是两道防线。写入只走 `sync_index_top_holdings`（`DATABASE_URL` 连接）。
 
 **闹钟：** `migrations/20261207_dispatch_index_top_holdings_from_db.sql`，工作日北京时间 20:30 / 21:30 / 22:30 拿当天的，08:30 补前一工作日的那一期；16 只指数这一天的十行到齐后不再叫。
 
