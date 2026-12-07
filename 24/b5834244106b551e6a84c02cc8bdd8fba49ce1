@@ -1,0 +1,28 @@
+src/scheduled_tasks/etf/cnindex_client.py
+  s_07ef7e0e450822::t_3795c06b6a7ed7 20
+  s_07ef7e0e450822::t_667e4f59270383 9
+  s_07ef7e0e450822::t_0a7b4b72f66eee 79-83,85-92,94-100
+  s_07ef7e0e450822::t_892002aa75bacc 68-69
+src/scheduled_tasks/models/migrations/20261207_index_top_holdings.sql
+  s_07ef7e0e450822::t_be9b13a73d3b9d 76,78-82
+doc/supabase-schema.md
+  s_07ef7e0e450822::t_1a18967ad94183 272
+tests/test_index_top_holdings.py
+  s_07ef7e0e450822::t_c1d71ae6541b8c 358-376
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "24b5834244106b551e6a84c02cc8bdd8fba49ce1",
+  "prompts": {},
+  "sessions": {
+    "s_07ef7e0e450822": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "8237ba10-dc1a-4a63-a142-8b214ec60119",
+        "model": "grok-4.7"
+      },
+      "human_author": "AbnerSun <sunyujiejohn@sina.com>"
+    }
+  }
+}
