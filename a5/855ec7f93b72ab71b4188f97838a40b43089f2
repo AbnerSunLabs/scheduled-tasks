@@ -1,0 +1,21 @@
+doc/supabase-schema.md
+  s_1590d3087581fd::t_81be6a1dc003b2 20,261
+src/scheduled_tasks/models/migrations/20261207_index_top_holdings.sql
+  s_1590d3087581fd::t_bb82eb21acbeb1 75,77-78
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "a5855ec7f93b72ab71b4188f97838a40b43089f2",
+  "prompts": {},
+  "sessions": {
+    "s_1590d3087581fd": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_1590d3087581fd",
+        "model": "unknown"
+      },
+      "human_author": "AbnerSun <sunyujiejohn@sina.com>"
+    }
+  }
+}
