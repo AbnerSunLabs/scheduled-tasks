@@ -1,0 +1,25 @@
+README.md
+  s_2dc100c1895140::t_202ac4071048ed 11,21,67
+doc/official-cross-check.md
+  s_2dc100c1895140::t_f6e452492ea178 50
+src/scheduled_tasks/models/migrations/20261208_unify_alarm_slots.sql
+  s_2dc100c1895140::t_e8e0e2102ae384 3-4,7-11,25-26,29-30,40-42,44-46
+tests/test_alarm_slots.py
+  s_2dc100c1895140::t_d3ea1a13b23969 48,52-54,70-71,77-78,81-85,97-156,162,164-167,169-174,179-180,182-183,214-223,239-244,248-263,265-285,301-312,318-334,338-339,343-369
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "5e3f14f55078b79c93412f01ba020f0f9eecb1d7",
+  "prompts": {},
+  "sessions": {
+    "s_2dc100c1895140": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_2dc100c1895140",
+        "model": "unknown"
+      },
+      "human_author": "AbnerSun <sunyujiejohn@sina.com>"
+    }
+  }
+}
