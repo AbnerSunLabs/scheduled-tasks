@@ -121,8 +121,8 @@ def _parse_holding(
     rank = row["holding_rank"]
     if not isinstance(rank, int) or isinstance(rank, bool) or not 1 <= rank <= HOLDING_COUNT:
         raise ValueError(f"bad holding_rank {rank!r}")
-    code = str(row["security_code"]).strip()
-    name = tidy_security_name(str(row["security_name"]))
+    code = _plain_text(row.get("security_code"), rank, "security_code")
+    name = tidy_security_name(_plain_text(row.get("security_name"), rank, "security_name"))
     if not code or not name:
         raise ValueError(f"rank {rank}: empty security code or name")
     # 先按两位小数记成要入库的样子再查：0.004 这样的值查原数能过，到了库里却变成 0.00
@@ -134,7 +134,12 @@ def _parse_holding(
         precise = float(precise)
         if not 0 < precise <= 100:
             raise ValueError(f"rank {rank}: precise_weight {precise} out of (0, 100]")
-    return rank, code, name, weight, precise, str(row.get("industry_name") or "").strip()
+        # 未取整的权重就是公布值去掉四舍五入。差出半个末位以上，两个口径就不是同一个数
+        if abs(precise - float(weight)) > 0.005 + FLOAT_EPSILON:
+            raise ValueError(
+                f"rank {rank}: precise_weight {precise} does not match published weight {weight}"
+            )
+    return rank, code, name, weight, precise, _optional_text(row.get("industry_name"), rank)
 
 
 def build_rows(index_code: str, source: str, snapshot: dict[str, Any]) -> list[dict[str, Any]]:
@@ -163,6 +168,11 @@ def build_rows(index_code: str, source: str, snapshot: dict[str, Any]) -> list[d
             "source": source,
         }
     ordered = [by_rank[rank] for rank in range(1, HOLDING_COUNT + 1)]
+    seen_codes: set[str] = set()
+    for row in ordered:
+        if row["security_code"] in seen_codes:
+            raise ValueError(f"duplicate security_code {row['security_code']}")
+        seen_codes.add(row["security_code"])
 
     # 名次是按权重从大到小排的：后一名的权重不该比前一名大
     for earlier, later in zip(ordered, ordered[1:], strict=False):
@@ -212,12 +222,31 @@ def sync_index_top_holdings(
                 _mark_missing(summary, index_code, session_day, snapshot["as_of_date"])
             else:
                 summary.success_codes.append(index_code)
-        except Exception as exc:  # noqa: BLE001 — 单只失败只回滚这一只
-            conn.rollback()
+        except Exception as exc:  # noqa: BLE001 — 单只失败只回滚这一只；连接也回不去就停
             summary.failure_codes.append(index_code)
             summary.errors.append({"index_code": index_code, "error": str(exc)})
-    _set_status(summary)
+            if _rollback(conn):
+                continue
+            summary.errors.append(
+                {
+                    "index_code": index_code,
+                    "error": "database connection lost; remaining indices were not synced",
+                }
+            )
+            # 已经提交的保留。状态和 finish_sync_run 用同一套，避免文件写 failed、库里却是 partial
+            _apply_status(summary)
+            return summary
+    _apply_status(summary)
     return summary
+
+
+def _rollback(conn: Any) -> bool:
+    """回滚这一只。连接已经断了就返回假，调用方停止后面的指数。"""
+    try:
+        conn.rollback()
+    except Exception:
+        return False
+    return True
 
 
 def _mark_missing(
@@ -238,11 +267,76 @@ def _mark_missing(
     )
 
 
-def _set_status(summary: SyncSummary) -> None:
-    if summary.failure_codes and summary.success_codes:
+def _plain_text(value: Any, rank: int, label: str) -> str:
+    """代码和简称只收文本。对象、布尔值、数组不转成字面量。"""
+    if not isinstance(value, str):
+        raise ValueError(f"rank {rank}: bad {label} {value!r}")
+    return value.strip()
+
+
+def _optional_text(value: Any, rank: int) -> str:
+    """行业可以缺。给了就得是文本，不能是数组或布尔值。"""
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"rank {rank}: bad industry_name {value!r}")
+    return value.strip()
+
+
+def _apply_status(summary: SyncSummary) -> None:
+    """和 ``finish_sync_run`` 同一套：有成功也有错误是 partial，只有错误是 failed。"""
+    if summary.errors and summary.success_codes:
         summary.status = "partial"
-    elif summary.failure_codes:
+    elif summary.errors:
         summary.status = "failed"
+    else:
+        summary.status = "success"
+
+
+def _write_summary(summary: SyncSummary) -> None:
+    SUMMARY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SUMMARY_PATH.write_text(
+        json.dumps(summary.to_dict(), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _finish_run(settings: Any, conn: Any, run_id: int, summary: SyncSummary) -> None:
+    """收尾运行记录。原连接已经断了就另开一条，避免记录停在 running、摘要却写成成功。"""
+    try:
+        finish_sync_run(
+            conn,
+            run_id,
+            success_codes=summary.success_codes,
+            failures=summary.errors,
+            meta=summary.to_dict(),
+        )
+        return
+    except Exception:
+        pass
+    try:
+        fresh = connect(settings.database_url)
+    except Exception as exc:  # noqa: BLE001 — 连不上就在摘要里留下收不了尾
+        _note_close_failure(summary, exc)
+        return
+    try:
+        finish_sync_run(
+            fresh,
+            run_id,
+            success_codes=summary.success_codes,
+            failures=summary.errors,
+            meta=summary.to_dict(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _note_close_failure(summary, exc)
+    finally:
+        fresh.close()
+
+
+def _note_close_failure(summary: SyncSummary, exc: BaseException) -> None:
+    """两次收尾都失败时，摘要不能仍是成功，退出码也不能是 0。"""
+    summary.errors.append({"index_code": "", "error": f"could not close sync run: {exc}"})
+    _apply_status(summary)
 
 
 def run() -> SyncSummary:
@@ -251,6 +345,7 @@ def run() -> SyncSummary:
     session_day = resolve_session_date(raw_session_date)
     conn = connect(settings.database_url)
     summary = SyncSummary()
+    run_id: int | None = None
     try:
         run_id = create_sync_run(
             conn,
@@ -268,20 +363,19 @@ def run() -> SyncSummary:
             require_session=bool(raw_session_date),
         )
         summary.run_id = run_id
-        finish_sync_run(
-            conn,
-            run_id,
-            success_codes=summary.success_codes,
-            failures=summary.errors,
-            meta=summary.to_dict(),
-        )
+        _finish_run(settings, conn, run_id, summary)
+    except Exception as exc:  # noqa: BLE001 — 入口自己挂了也要留下失败摘要
+        summary.status = "failed"
+        summary.run_id = run_id
+        summary.errors.append({"index_code": "", "error": str(exc)})
+        if run_id is not None:
+            _finish_run(settings, conn, run_id, summary)
     finally:
-        conn.close()
-        SUMMARY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        SUMMARY_PATH.write_text(
-            json.dumps(summary.to_dict(), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _write_summary(summary)
     return summary
 
 

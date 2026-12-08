@@ -14,6 +14,9 @@ permissions:
 jobs:
   sync-index-top-holdings:
     runs-on: ubuntu-latest
+    # 四档之间相隔一小时。单次超过 20 分钟就停，把后面的档让出来。
+    # 官网只留当期，卡住的这一档不能占住下一档。
+    timeout-minutes: 20
     concurrency:
       group: sync-index-top-holdings
       cancel-in-progress: false

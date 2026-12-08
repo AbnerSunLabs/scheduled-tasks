@@ -64,7 +64,9 @@ def _http_get_json(url: str, *, timeout: float = REQUEST_TIMEOUT_SEC) -> dict[st
 
 
 def _weight(value: Any, position: int) -> float | None:
-    """占位的 ``--``、空值不算权重；别的写不成数字的值说明回包变了，报错。"""
+    """占位的 ``--``、空值不算权重；布尔值和别的写不成数字的值说明回包变了，报错。"""
+    if isinstance(value, bool):
+        raise ValueError(f"cnindex row {position}: bad weight {value!r}")
     if isinstance(value, str):
         value = value.strip()
     if value == "--" or value is None or value == "":
@@ -107,52 +109,84 @@ def _status(payload: Any) -> str:
     return f"code={payload.get('code')!r} msg={str(payload.get('msg'))[:80]!r}"
 
 
+def _cnindex_identity(item: dict[str, Any], position: int, expected: str) -> None:
+    """回包里的指数代码必须就是请求的那一只。缺了或是别的指数都报错，不用请求代码盖过去。"""
+    bare = str(item.get("indexcode") or "").strip().upper().split(".", 1)[0]
+    if bare != expected:
+        raise ValueError(
+            f"cnindex row {position}: indexcode {item.get('indexcode')!r} does not match {expected}"
+        )
+
+
+def _cnindex_text(value: Any, position: int, label: str) -> str:
+    """文本字段。缺省是空字符串。对象、布尔值、数组报错，不转成字面量。"""
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"cnindex row {position}: bad {label} {value!r}")
+    return value.strip()
+
+
+def _cnindex_holding(
+    item: dict[str, Any], position: int, expected: str
+) -> tuple[str, dict[str, Any]] | None:
+    """有权重的一行。占位行返回 ``None``。前十缺位时不把后面的行补进来，名次保持官网的位置。"""
+    weight = _weight(item.get("weight"), position)
+    if weight is None:
+        return None
+    _cnindex_identity(item, position, expected)
+    security_code = _cnindex_text(item.get("seccode"), position, "seccode")
+    security_name = _cnindex_text(item.get("secname"), position, "secname")
+    if not security_code or not security_name:
+        raise ValueError(f"cnindex row {position}: empty seccode or secname")
+    if security_code == "--" or security_name == "--":
+        raise ValueError(f"cnindex row {position}: placeholder seccode or secname")
+    return _date(item.get("dateStr"), position), {
+        "security_code": security_code,
+        "security_name": security_name,
+        "weight_pct": weight,
+        "precise_weight": None,
+        "industry_name": _cnindex_text(item.get("trade"), position, "trade"),
+    }
+
+
 def parse_cnindex_detail(payload: dict[str, Any], index_code: str) -> dict[str, Any] | None:
     """从成分明细的回包里取出 ``{"as_of_date", "rows"}``。
 
-    ``rows`` 每项是 ``holding_rank``（按官网给出的顺序，从 1 起）、``security_code``、
+    ``rows`` 每项是 ``holding_rank``（官网给出的位置，从 1 起）、``security_code``、
     ``security_name``、``weight_pct``（公布的权重，两位小数）、``precise_weight``（国证不给，恒为空）、
     ``industry_name``。
     一条权重都没有时返回 ``None``（官网没有这只指数的数据）。回包里没有 ``rows`` 是接口出错了，抛
-    ``RuntimeError``。这里不限制行数，是不是正好十条由写入前的复核来卡。
+    ``RuntimeError``。前十里缺一行、或有权重的行不是同一天，就报错，不把后面的行顺位补上。
+    这里不限制行数，是不是正好十条由写入前的复核来卡。
     """
     data = payload.get("data")
     items = data.get("rows") if isinstance(data, dict) else None
     if not isinstance(items, list):
         raise RuntimeError(f"cnindex sample-detail returned no rows ({_status(payload)})")
 
-    dated: list[tuple[str, dict[str, Any]]] = []
+    expected = to_cnindex_code(index_code)
+    parsed: list[tuple[int, str, dict[str, Any]]] = []
     for position, item in enumerate(items, start=1):
         if not isinstance(item, dict):
             continue
-        weight = _weight(item.get("weight"), position)
-        if weight is None:
+        holding = _cnindex_holding(item, position, expected)
+        if holding is None:
             continue
-        security_code = str(item.get("seccode") or "").strip()
-        security_name = str(item.get("secname") or "").strip()
-        if not security_code or not security_name:
-            raise ValueError(f"cnindex row {position}: empty seccode or secname")
-        dated.append(
-            (
-                _date(item.get("dateStr"), position),
-                {
-                    "security_code": security_code,
-                    "security_name": security_name,
-                    "weight_pct": weight,
-                    "precise_weight": None,
-                    "industry_name": str(item.get("trade") or "").strip(),
-                },
-            )
-        )
-    if not dated:
+        day, row = holding
+        parsed.append((position, day, row))
+    if not parsed:
         return None
-    # 只认最新一个数据日，名次按官网给出的顺序
-    as_of_date = max(day for day, _ in dated)
-    latest = [row for day, row in dated if day == as_of_date]
-    rows = [{"holding_rank": rank, **row} for rank, row in enumerate(latest, start=1)]
+    positions = [position for position, _, _ in parsed]
+    if positions != list(range(1, len(parsed) + 1)):
+        raise ValueError("cnindex top holdings have a gap; refusing to renumber")
+    days = {day for _, day, _ in parsed}
+    if len(days) != 1:
+        raise ValueError("cnindex top holdings span more than one date")
+    rows = [{"holding_rank": position, **row} for position, _, row in parsed]
     return {
         "index_code": index_code.strip().upper(),
-        "as_of_date": as_of_date,
+        "as_of_date": days.pop(),
         "rows": rows,
     }
 

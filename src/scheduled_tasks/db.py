@@ -730,6 +730,46 @@ def _same_holdings(stored: list[dict[str, Any]], incoming: list[dict[str, Any]])
     return True
 
 
+def _lock_holding_batch(cur: Any, index_code: str, as_of_date: str) -> None:
+    """挡住同一期的交叉写入。本地回填和闹钟工作流不在同一个并发组里。"""
+    cur.execute(
+        "select pg_advisory_xact_lock(hashtext(%s)::bigint)",
+        (f"index_top_holdings:{index_code}:{as_of_date}",),
+    )
+
+
+def _stored_holdings(cur: Any, index_code: str, as_of_date: str) -> list[dict[str, Any]]:
+    cur.execute(
+        """
+        select holding_rank, security_code, security_name, weight_pct, precise_weight,
+               industry_name, source, created_at
+        from public.index_top_holdings
+        where index_code = %s and as_of_date = %s
+        order by holding_rank
+        """,
+        (index_code, as_of_date),
+    )
+    return [dict(row) for row in cur.fetchall()]
+
+
+def _first_created_at(stored: list[dict[str, Any]]) -> Any:
+    """同一期修订时留住第一次写入的时间。库里还没有这一期就交给 now()。"""
+    stamps = [row["created_at"] for row in stored if row.get("created_at") is not None]
+    return min(stamps) if stamps else None
+
+
+_INSERT_HOLDINGS = """
+insert into public.index_top_holdings (
+  index_code, as_of_date, holding_rank, security_code, security_name,
+  weight_pct, precise_weight, industry_name, source, created_at, updated_at
+) values (
+  %(index_code)s, %(as_of_date)s, %(holding_rank)s, %(security_code)s,
+  %(security_name)s, %(weight_pct)s, %(precise_weight)s, %(industry_name)s,
+  %(source)s, coalesce(%(created_at)s, now()), now()
+)
+"""
+
+
 def replace_index_top_holdings(
     conn: Connection[dict[str, Any]],
     index_code: str,
@@ -741,39 +781,22 @@ def replace_index_top_holdings(
     删和写在同一个事务里，提交、回滚由调用方做。网站按「最新一个数据日取十行」来读，
     只写进去一部分的话会把前一天的行带出来，所以这一批要么全在、要么全不在。
     库里这一期和要写的逐行相同就不动它，返回 0：闹钟每一档重试都会把官网手上这一期再写一遍，
-    内容没变就不删了重写，「首次写入时间」不会被刷新。返回值是这次新写进去的行数。
+    内容没变就不删了重写。内容变了重写时，``created_at`` 仍用这一期第一次写入的时间。
+    返回值是这次新写进去的行数。
     """
     values = list(rows)
     with conn.cursor() as cur:
-        cur.execute(
-            """
-            select holding_rank, security_code, security_name, weight_pct, precise_weight,
-                   industry_name, source
-            from public.index_top_holdings
-            where index_code = %s and as_of_date = %s
-            order by holding_rank
-            """,
-            (index_code, as_of_date),
-        )
-        if _same_holdings(cur.fetchall(), values):
+        _lock_holding_batch(cur, index_code, as_of_date)
+        stored = _stored_holdings(cur, index_code, as_of_date)
+        comparable = [{field: row[field] for field in _HOLDING_FIELDS} for row in stored]
+        if _same_holdings(comparable, values):
             return 0
+        created_at = _first_created_at(stored)
         cur.execute(
             "delete from public.index_top_holdings where index_code = %s and as_of_date = %s",
             (index_code, as_of_date),
         )
         if not values:
             return 0
-        cur.executemany(
-            """
-            insert into public.index_top_holdings (
-              index_code, as_of_date, holding_rank, security_code, security_name,
-              weight_pct, precise_weight, industry_name, source, created_at, updated_at
-            ) values (
-              %(index_code)s, %(as_of_date)s, %(holding_rank)s, %(security_code)s,
-              %(security_name)s, %(weight_pct)s, %(precise_weight)s, %(industry_name)s,
-              %(source)s, now(), now()
-            )
-            """,
-            values,
-        )
+        cur.executemany(_INSERT_HOLDINGS, [dict(row, created_at=created_at) for row in values])
     return len(values)

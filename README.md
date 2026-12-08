@@ -125,17 +125,24 @@ python3 -m scheduled_tasks.jobs.sync_etf_kline_yfinance \
   --mode=full --codes=159915,563360
 ```
 
-7. **指数前十大持仓**（两份迁移，先后有讲究）：
+7. **指数前十大持仓**（先建表并回填，再启用闹钟）：
 
 ```bash
-# 建表 + 公开读 RLS（幂等）。网站（stock-charts）上线前必须先跑这一份
+# 建表、行级安全和只读授权在同一个事务里（幂等）。网站上线前必须先跑这一份。
+# 单独执行，不要再套 --single-transaction。
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
-  -f src/scheduled_tasks/models/migrations/20261207_index_top_holdings.sql
-# 闹钟。要等 sync-index-top-holdings.yml 合并进 main 之后再跑：闹钟叫的是主干上的工作流
+  -f src/scheduled_tasks/models/migrations/20261207_index_top_holdings.sql &&
+# 回填前先确认 indices 里这 16 只父记录都在。基线不播种指数行；
+# 收盘任务 sync_index_levels 拉到数据后才会补上。创业板R 399606.SZ 只在收盘名单里，
+# 回填前要先成功跑过一次指数收盘同步，否则外键会整只回滚。
+# 回填放在启用闹钟之前，避免和自动任务同时写同一期。
+# 退出码不是 0 就停在这里，整块粘贴也不会继续登记闹钟。
+python3 -m scheduled_tasks.jobs.sync_index_top_holdings &&
+# 闹钟。要等 sync-index-top-holdings.yml 合并进 main 之后再跑：闹钟叫的是主干上的工作流。
+# 还要先跑过 20261108 的两份闹钟迁移（private schema、github_workflow_dispatch），见 doc/supabase-schema.md。
+# 取消旧档和重新登记在同一个事务里。单独执行，不要再套 --single-transaction。
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   -f src/scheduled_tasks/models/migrations/20261207_dispatch_index_top_holdings_from_db.sql
-# 回填一次官网当前的一期
-python3 -m scheduled_tasks.jobs.sync_index_top_holdings
 ```
 
 ## 本地运行

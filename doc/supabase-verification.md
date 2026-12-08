@@ -6,7 +6,7 @@ Use Supabase Studio as the primary online verification surface.
 
 1. Create a Supabase project.
 2. Open SQL Editor.
-3. **新库**：执行 `src/scheduled_tasks/models/schema.sql`。
+3. **新库**：执行 `src/scheduled_tasks/models/schema.sql`。前十大持仓这张表在基线里和只读权限同一个语句生效；接着仍要单独执行 `20261207_index_top_holdings.sql`（整份一个事务，幂等），已有库补这张表时也走这一份，不要拆开跑。
 4. **已有库（含 `etf_grid_*`）**：执行幂等迁移
 
 ```bash

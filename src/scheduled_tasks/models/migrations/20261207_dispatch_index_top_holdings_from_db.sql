@@ -25,6 +25,7 @@ as $$
       )
     group by index_code
     having count(*) = 10
+       and count(distinct security_code) = 10
   ) complete
 $$;
 
@@ -85,6 +86,10 @@ grant execute on function private.index_top_holdings_complete(date) to postgres;
 grant execute on function private.dispatch_index_top_holdings_evening() to postgres;
 grant execute on function private.dispatch_index_top_holdings_morning() to postgres;
 
+-- 取消旧档和重新登记在同一个事务里。重跑中途断开时，原来的四档还在。
+-- 单独执行这一份，不要再套 --single-transaction：里面的 commit 会把外层事务提前提交。
+begin;
+
 do $$
 declare
   job_name text;
@@ -110,3 +115,5 @@ select cron.schedule('dispatch-index-top-holdings-0830', '30 0 * * 1-5', $$selec
 select cron.schedule('dispatch-index-top-holdings-2030', '30 12 * * 1-5', $$select private.dispatch_index_top_holdings_evening()$$);
 select cron.schedule('dispatch-index-top-holdings-2130', '30 13 * * 1-5', $$select private.dispatch_index_top_holdings_evening()$$);
 select cron.schedule('dispatch-index-top-holdings-2230', '30 14 * * 1-5', $$select private.dispatch_index_top_holdings_evening()$$);
+
+commit;

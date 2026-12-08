@@ -246,32 +246,32 @@ erDiagram
 
 ### `index_top_holdings` — 指数前十大持仓
 
-> DDL 见 `schema.sql` 与 `migrations/20261207_index_top_holdings.sql`（后者另补公开读 RLS）。
-> 每只指数每个数据日十行；当前 16 只：中证官网 14 只、国证官网 2 只。名单在 `sync_index_top_holdings.py` 的 `INDEX_HOLDING_SPECS`。
+> DDL 见 `schema.sql` 与 `migrations/20261207_index_top_holdings.sql`。两处都把建表和公开读权限放在同一步里。
+> 每只指数每个数据日十行，同一期的证券代码不重复；当前 16 只：中证官网 14 只、国证官网 2 只。名单在 `sync_index_top_holdings.py` 的 `INDEX_HOLDING_SPECS`。回填前 `indices` 里要已有这 16 只父记录（收盘同步会补上，基线不播种）。
 
 | 列名 | 类型 | 约束 | 说明 |
 | --- | --- | --- | --- |
 | `index_code` | `text` | **PK**；FK → `indices.code` CASCADE | 指数代码，带交易所后缀 |
 | `as_of_date` | `date` | **PK** | 数据日：官网给出的日期，不用运行当天冒充 |
 | `holding_rank` | `smallint` | **PK**；CHECK `1` 到 `10` | 名次 |
-| `security_code` | `text` | NOT NULL；非空白 | 证券代码 |
+| `security_code` | `text` | NOT NULL；非空白；与指数、数据日唯一 | 证券代码 |
 | `security_name` | `text` | NOT NULL；非空白 | 证券简称，已去掉交易所用来对齐的空格 |
 | `weight_pct` | `numeric(6,2)` | NOT NULL；CHECK `(0, 100]` | 官网公布的权重（%），两位小数 |
 | `precise_weight` | `double precision` | 可空；CHECK `(0, 100]` 或 null | 中证给的未取整权重（%），用来算前十合计；国证为空 |
 | `industry_name` | `text` | 可空 | 官网给出的行业 |
 | `source` | `text` | NOT NULL；CHECK ∈ `csindex` / `cnindex` | 写入来源 |
-| `created_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | 首次写入时间 |
-| `updated_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | 最近写入时间 |
+| `created_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | 这一期第一次写入的时间；后来修订同一期时保留 |
+| `updated_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | 最近一次写入的时间 |
 
 **索引：** `idx_index_top_holdings_latest`：`(index_code, as_of_date DESC, holding_rank ASC)`，对应网站「一只指数最新一个数据日的十行」的读法。
 
-**写入：** `sync_index_top_holdings` 按指数、按数据日 **删旧写新**，十行在同一个事务里。网站把不足十行的最新一天当作没有数据，所以不能只写一部分。库里的内容和要写的逐行相同时不动它（闹钟重试时不会把同一期反复重写）。
+**写入：** `sync_index_top_holdings` 按指数、按数据日 **删旧写新**，十行在同一个事务里，并先拿这一期的事务锁，避免本地回填和闹钟同时插同一批。网站把不足十行的最新一天当作没有数据，所以不能只写一部分。库里的内容和要写的逐行相同时不动它（闹钟重试时不会把同一期反复重写）。内容有变化时整批重写，`created_at` 仍用这一期第一次写入的时间。
 
 **RLS：** `index_top_holdings_select_anon` / `index_top_holdings_select_authenticated`（`USING (true)`；由 `20261207_index_top_holdings.sql` 幂等补齐）。
 
 **权限：** `anon`、`authenticated` 只有 SELECT。Supabase 默认把 `public` 下新表的全部表权限给这两个角色，迁移里全部收回、只留 SELECT，和只放读的行级安全是两道防线。收回和重新授予写在同一个语句块里，重跑迁移不会出现短暂读不到的空档。写入只走 `sync_index_top_holdings`（`DATABASE_URL` 连接）。
 
-**闹钟：** `migrations/20261207_dispatch_index_top_holdings_from_db.sql`，工作日北京时间 20:30 / 21:30 / 22:30 拿当天的，08:30 补前一工作日的那一期；16 只指数这一天的十行到齐后不再叫。
+**闹钟：** `migrations/20261207_dispatch_index_top_holdings_from_db.sql`，工作日北京时间 20:30 / 21:30 / 22:30 拿当天的，08:30 补前一工作日的那一期；16 只指数这一天都是十行、且十个证券代码互不相同，才不再叫。回填完成后再启用闹钟。
 
 ### 视图 `index_latest_snapshot`
 
@@ -437,7 +437,7 @@ yfinance（Yahoo；海外 runner 可用）
 ## 初始化与维护
 
 ```bash
-# 新库（表 DDL + 当前指数视图；不含账本表、不含 RLS）
+# 新库（表 DDL + 当前指数视图；不含账本表。前十大持仓在基线里和只读权限同一步生效，其余共享表的行级安全仍由下面的迁移补）
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/schema.sql
 
 # 共享表 RLS 函数（新库与已有库均需；历史文件会建账本 12 表，下一行立刻 drop）
@@ -449,11 +449,18 @@ psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260718_etf_pool_
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260721_add_index_daily_metrics.sql
 # 网格计算器保存表（新库与已有库均需；与账本 drop 独立）
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260807_grid_strategies.sql
-# 指数前十大持仓表 + 公开读 RLS（幂等；新库若已跑最新 schema.sql 仍建议执行以补 RLS）
-psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20261207_index_top_holdings.sql
-# 指数前十大持仓的闹钟（要等 sync-index-top-holdings.yml 合并进 main 之后再跑：闹钟叫的是主干上的工作流）。
+# 指数前十大持仓表 + 公开读 RLS（幂等，整份一个事务，不要拆开，也不要再套 --single-transaction）
+# 新库基线已经带上这张表和只读权限；已有库靠这一份补上。
+psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20261207_index_top_holdings.sql &&
+# 启用闹钟之前先做完回填，顺序同 README 第 7 步：
+# indices 里 16 只父记录都要在（基线不播种；收盘同步补上。399606.SZ 要先成功跑过一次指数收盘，否则外键会整只回滚），
+# 再把官网当前这一期写进去。缺了这一步，闹钟启用后网站仍要等到下一档才看得到已有快照。
+# 回填退出码不是 0 就停在这里，整块粘贴也不会继续登记闹钟。后面的其他迁移不受影响。
+python3 -m scheduled_tasks.jobs.sync_index_top_holdings &&
+# 指数前十大持仓的闹钟。要等 sync-index-top-holdings.yml 合并进 main 之后再跑。
 # 前提是 20261108 的两份闹钟迁移已经跑过：20261108_dispatch_index_levels_from_db.sql 建了 private schema、
-# pg_cron、pg_net，20261108_dispatch_remaining_jobs_from_db.sql 建了 private.github_workflow_dispatch，这个闹钟靠它们叫醒工作流
+# pg_cron、pg_net，20261108_dispatch_remaining_jobs_from_db.sql 建了 private.github_workflow_dispatch。
+# 这份自己有事务（取消旧档和重新登记一起提交）。单独执行，不要再套 --single-transaction。
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20261207_dispatch_index_top_holdings_from_db.sql
 # 下线汇率表（幂等；Live 若已 drop 则为 no-op）
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260721_drop_fx_rates.sql

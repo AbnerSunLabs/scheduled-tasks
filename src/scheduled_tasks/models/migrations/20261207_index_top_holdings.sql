@@ -3,6 +3,10 @@
 -- 网站（stock-charts）只读：每次取一只指数最新一个数据日的十行。最新一天不足十行时网站按没有数据
 -- 处理，所以十行必须一起写、不能只写一部分。
 -- 幂等：Live 已有表时 CREATE IF NOT EXISTS 为 no-op；仍补索引、COMMENT、公开读 RLS。
+-- 整份放在一个事务里。用 psql -f 逐条执行时，建表、行级安全和只读授权要么一起生效，
+-- 要么全部撤销。不要再在外面套 --single-transaction，这一份自己会提交。
+
+begin;
 
 create table if not exists public.index_top_holdings (
   index_code text not null references public.indices(code) on delete cascade,
@@ -25,7 +29,8 @@ create table if not exists public.index_top_holdings (
   ),
   constraint index_top_holdings_source_known check (source in ('csindex', 'cnindex')),
   constraint index_top_holdings_code_not_blank check (length(btrim(security_code)) > 0),
-  constraint index_top_holdings_name_not_blank check (length(btrim(security_name)) > 0)
+  constraint index_top_holdings_name_not_blank check (length(btrim(security_name)) > 0),
+  constraint index_top_holdings_security_unique unique (index_code, as_of_date, security_code)
 );
 
 -- 网站的读法：一只指数按数据日倒序、名次正序取十行。主键的排序方向和它相反，所以另建这个索引
@@ -42,7 +47,7 @@ comment on column public.index_top_holdings.weight_pct is '官网公布的权重
 comment on column public.index_top_holdings.precise_weight is '中证给的未取整权重（%），用来算前十合计；国证为空';
 comment on column public.index_top_holdings.industry_name is '官网给出的行业';
 comment on column public.index_top_holdings.source is '写入来源：csindex（中证官网）或 cnindex（国证官网）';
-comment on column public.index_top_holdings.created_at is '首次写入时间';
+comment on column public.index_top_holdings.created_at is '这一期第一次写入的时间；修订同一期时保留';
 comment on column public.index_top_holdings.updated_at is '最近写入时间';
 
 do $$
@@ -80,3 +85,20 @@ begin
   revoke all on public.index_top_holdings from anon, authenticated;
   grant select on public.index_top_holdings to anon, authenticated;
 end $$;
+
+-- 表已经建过、当时还没有「同一期证券不重复」这条约束时补上。新建的表在建表语句里已经有了。
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_constraint
+    where conrelid = 'public.index_top_holdings'::regclass
+      and conname = 'index_top_holdings_security_unique'
+  ) then
+    alter table public.index_top_holdings
+      add constraint index_top_holdings_security_unique
+      unique (index_code, as_of_date, security_code);
+  end if;
+end $$;
+
+commit;

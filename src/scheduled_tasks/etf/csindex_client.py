@@ -158,6 +158,86 @@ def fetch_index_window(
 TOP10_PATH = "/csindex-home/index/weight/top10new/{code}"
 
 
+def _read_number(value: Any, label: str) -> float | None:
+    """缺省返回 ``None``。布尔值、带单位的文字这类写不成数的值抛 ``ValueError``，不当成缺省。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"csindex top10: bad {label} {value!r}")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError as error:
+            raise ValueError(f"csindex top10: bad {label} {value!r}") from error
+    return float(value)
+
+
+def _snapshot_date(value: Any, label: str) -> str:
+    """完整校验后再收成 ``YYYY-MM-DD``。不先截前十个字符，避免把非法尾巴当成合法日期。"""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text = str(value).strip()
+    if len(text) == 8 and text.isdigit():
+        try:
+            parsed = date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+        except ValueError as error:
+            raise ValueError(f"csindex top10: bad {label} {text!r}") from error
+        return parsed.isoformat()
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
+        pass
+    try:
+        return datetime.fromisoformat(text).date().isoformat()
+    except ValueError as error:
+        raise ValueError(f"csindex top10: bad {label} {text!r}") from error
+
+
+def _text_field(value: Any, label: str) -> str:
+    """文本字段。缺省是空字符串。对象、布尔值、数组报错，不转成字面量。"""
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"csindex top10: bad {label} {value!r}")
+    return value.strip()
+
+
+def _csindex_row(item: dict[str, Any], expected: str, as_of_date: str) -> dict[str, Any] | None:
+    """一条能用的持仓。缺字段就跳过；写坏的数字、串了指数、明细日期对不上则报错。"""
+    rank_number = _read_number(item.get("rowNum"), "rowNum")
+    weight = _read_number(item.get("weight"), "weight")
+    precise = _read_number(item.get("preciseWeight"), "preciseWeight")
+    security_code = _text_field(item.get("securityCode"), "securityCode")
+    security_name = _text_field(item.get("securityName"), "securityName")
+    if rank_number is None or weight is None or not security_code or not security_name:
+        return None
+    if not rank_number.is_integer():
+        raise ValueError(f"csindex top10: bad rowNum {item.get('rowNum')!r}")
+    bare = str(item.get("indexCode") or "").strip().upper().split(".", 1)[0]
+    if bare != expected:
+        raise ValueError(
+            f"csindex top10: indexCode {item.get('indexCode')!r} does not match {expected}"
+        )
+    row_day = _snapshot_date(item.get("tradeDate"), "tradeDate")
+    if row_day != as_of_date:
+        raise ValueError(
+            f"csindex top10: tradeDate {row_day} does not match updateDate {as_of_date}"
+        )
+    return {
+        "holding_rank": int(rank_number),
+        "security_code": security_code,
+        "security_name": security_name,
+        "weight_pct": weight,
+        "precise_weight": precise,
+        "industry_name": _text_field(item.get("cics2ndName"), "cics2ndName"),
+    }
+
+
 def parse_csindex_top10(
     payload: dict[str, Any],
     index_code: str,
@@ -167,42 +247,25 @@ def parse_csindex_top10(
     ``rows`` 每项是 ``holding_rank``、``security_code``、``security_name``、``weight_pct``
     （公布的权重，两位小数）、``precise_weight``（未取整的权重）、``industry_name``。
     缺数据日或一条权重都没有时返回 ``None``（官网没有这只指数的数据）。
-    数据日不是 ISO 的写法时抛 ``ValueError``：不让它带着别的样子进库。
+    数据日不是支持的写法、回包不是这只指数、或明细日期和数据日不是同一天时抛 ``ValueError``。
     """
     data = payload.get("data")
     if not isinstance(data, dict):
         return None
-    raw_date = str(data.get("updateDate") or "").strip()[:10]
-    if not raw_date:
+    raw_date = data.get("updateDate")
+    if raw_date is None or str(raw_date).strip() == "":
         return None
-    try:
-        as_of_date = date.fromisoformat(raw_date).isoformat()
-    except ValueError as error:
-        raise ValueError(f"csindex top10: bad updateDate {raw_date!r}") from error
-
+    as_of_date = _snapshot_date(raw_date, "updateDate")
     weight_list = data.get("weightList")
     if not isinstance(weight_list, list):
         return None
-    rows: list[dict[str, Any]] = []
-    for item in weight_list:
-        if not isinstance(item, dict):
-            continue
-        rank = _int(item.get("rowNum"))
-        security_code = str(item.get("securityCode") or "").strip()
-        security_name = str(item.get("securityName") or "").strip()
-        weight = _num(item.get("weight"))
-        if rank is None or not security_code or not security_name or weight is None:
-            continue
-        rows.append(
-            {
-                "holding_rank": rank,
-                "security_code": security_code,
-                "security_name": security_name,
-                "weight_pct": weight,
-                "precise_weight": _num(item.get("preciseWeight")),
-                "industry_name": str(item.get("cics2ndName") or "").strip(),
-            }
-        )
+    expected = to_csindex_code(index_code)
+    rows = [
+        row
+        for item in weight_list
+        if isinstance(item, dict)
+        and (row := _csindex_row(item, expected, as_of_date)) is not None
+    ]
     if not rows:
         return None
     return {"index_code": index_code.strip().upper(), "as_of_date": as_of_date, "rows": rows}
