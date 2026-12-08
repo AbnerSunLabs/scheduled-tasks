@@ -429,6 +429,26 @@ def test_cnindex_refuses_a_payload_for_another_index() -> None:
         parse_cnindex_detail({"data": {"rows": [row]}}, "399606.SZ")
 
 
+def test_cnindex_refuses_a_placeholder_row_that_names_another_index() -> None:
+    # 占位行（权重是 "--"）也带指数代码这一栏：带的是别的指数同样要拒，不能因为它是占位行就先跳过
+    placeholders = [cnindex_row("--", "--", "--", "--", indexcode="399006") for _ in range(10)]
+
+    with pytest.raises(ValueError, match="indexcode"):
+        parse_cnindex_detail(
+            {"data": {"rows": [cnindex_row("300750", "宁德时代", "12.87", "工业")] + placeholders}},
+            "399606.SZ",
+        )
+
+
+def test_cnindex_skips_a_placeholder_row_that_names_no_index() -> None:
+    rows = [cnindex_row("300750", "宁德时代", "12.87", "工业")] + ten_placeholder_rows()
+
+    snapshot = parse_cnindex_detail({"data": {"rows": rows}}, "399606.SZ")
+
+    assert snapshot is not None
+    assert len(snapshot["rows"]) == 1
+
+
 def test_cnindex_does_not_promote_a_later_row_into_a_gap() -> None:
     payload = load_fixture("cnindex_sample_detail_399606.json")
     rows = payload["data"]["rows"]
@@ -1010,7 +1030,7 @@ def test_run_closes_the_sync_record_on_a_fresh_connection(tmp_path: Path) -> Non
 
 
 def test_failing_to_close_the_sync_record_is_not_a_success(tmp_path: Path) -> None:
-    # 十六只都写完了，原连接和新连接都收不了尾：摘要不能仍是成功，进程也不能以 0 退出
+    # 名单里的指数都写完了，原连接和新连接都收不了尾：摘要不能仍是成功，进程也不能以 0 退出
     calls = {"n": 0}
 
     def connect(_url: str) -> FakeConn:

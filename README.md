@@ -6,7 +6,9 @@ GitHub Actions 定时任务：将 **Yahoo Finance（yfinance）** ETF 日 K、�
 
 本仓库独立于 `stock-view` / `stock-charts`。旧指数日线表 `index_daily_prices` 已删除；`index_daily_metrics` 存收盘/PE/PB（Phase 1 主跑沪深 300）。红色火箭 job `sync_hongsehuojian_fill_validate` 可刷新 `index_valuation` 与 `index_daily_metrics` PE/PB。表结构见 [doc/supabase-schema.md](./doc/supabase-schema.md)。
 
-> 闹钟时点：全部闹钟只用这几个北京时间——工作日 09:40、10:40、16:00、19:30、20:30、21:30，周日 10:00、11:00。能同时跑的任务放在同一个时点；只有官网双源校验要等取数的结果，所以排在其后一档。只许在这些时点上登记闹钟，由 `tests/test_alarm_slots.py` 守着，要加时点先改它。场外基金净值还没上线，它的闹钟不在其内。
+> 闹钟时点：全部闹钟只用这几个北京时间——工作日 09:40、10:40、16:00、19:15、19:30、20:15、20:30、21:15、21:30，周日 10:00、11:00。能同时跑的任务放在同一个时点。只许在这些时点上登记闹钟，由 `tests/test_alarm_slots.py` 守着，要加时点先改它；估值和指数收盘不许落在同一档，也由它守着。场外基金净值还没上线，它的闹钟不在其内。
+>
+> 两组晚间的时点不并成一组：指数估值和指数收盘都会写沪深300当天的收盘，后写的覆盖先写的。现在靠估值早一刻钟先写、指数收盘后写，让官网的收盘最后落库；并到同一档就变成看谁先跑完。
 
 ## 当前范围
 
@@ -21,7 +23,7 @@ GitHub Actions 定时任务：将 **Yahoo Finance（yfinance）** ETF 日 K、�
 ### 指数估值（红色火箭）
 
 - 数据源：华夏基金「红色火箭」站内 `fundex-quote` JSON（**非官方**）。
-- 闹钟：工作日北京 19:30 / 20:30 / 21:30，和指数收盘同一组时点。沪深300估值快照已经是当天就不再叫。带日期，休市跳过。
+- 闹钟：工作日北京 19:15 / 20:15 / 21:15。沪深300估值快照已经是当天就不再叫。带日期，休市跳过。不并进 19:30 那一组，原因见开头的「闹钟时点」。
 - Phase 1 默认：`510300` / `000300.SH`；`valuation-only`。
 - 写入：
   - `index_valuation`：当日 PE + 5y/10y 均值快照
@@ -62,7 +64,7 @@ GitHub Actions 定时任务：将 **Yahoo Finance（yfinance）** ETF 日 K、�
 ### 官网双源校验
 
 - 上交所（ETF）+ 中证（指数）vs 库；默认只比对告警，`--apply-official --yes` 才纠偏；纠偏后主写不覆盖不复权 OHLC，`adj_check` 仍可刷复权列。
-- 闹钟：工作日北京 20:30 / 21:30，排在估值取数的下一档（它要比对估值写进库的结果）。当天已经成功比对过就不再叫。带日期，休市跳过。
+- 闹钟：工作日北京 20:15 / 21:15，和指数估值同一组时点，排在 ETF 当日收盘写完之后。定时入口带 `--from-pool`，只比对沪市 ETF，跳过指数和估值那一半。当天已经成功比对过就不再叫。带日期，休市跳过。
 - 入口：`python -m scheduled_tasks.jobs.sync_official_cross_check`（见 [doc/official-cross-check.md](doc/official-cross-check.md)）
 
 ### 共享 RLS（历史 cockpit migration）

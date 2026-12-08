@@ -139,10 +139,11 @@ def _cnindex_holding(
     item: dict[str, Any], position: int, expected: str
 ) -> tuple[str, dict[str, Any]] | None:
     """有权重的一行。占位行返回 ``None``。前十缺位时不把后面的行补进来，名次保持官网的位置。"""
+    # 指数代码先核对，再判断是不是占位行：占位行也带这一栏，带的是别的指数同样要拒
+    _cnindex_identity(item, position, expected)
     weight = _weight(item.get("weight"), position)
     if weight is None:
         return None
-    _cnindex_identity(item, position, expected)
     security_code = _cnindex_text(item.get("seccode"), position, "seccode")
     security_name = _cnindex_text(item.get("secname"), position, "secname")
     if not security_code or not security_name:
