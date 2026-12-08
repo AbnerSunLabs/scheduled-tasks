@@ -47,7 +47,7 @@ python3 -m scheduled_tasks.jobs.sync_official_cross_check --apply-official --yes
 
 Workflow：`.github/workflows/sync-official-cross-check.yml`
 
-- 定时：工作日北京约 20:15（ETF 日 K 之后；定时入口带 `--from-pool`，只比对沪市 ETF，跳过指数和估值那一半），默认 `--from-pool` **只比对**；定时启动前做 A 股交易日闸门（休市跳过，见 [ashare-trading-day-gate.md](./ashare-trading-day-gate.md)）
+- 定时：工作日北京 20:30 / 21:30，每一次都排在 ETF 当日日 K 的一次重试之后（库里缺当天的行时只计数、照样算成功，所以不能排在重试之前）；定时入口带 `--from-pool`，只比对沪市 ETF，跳过指数和估值那一半；默认 `--from-pool` **只比对**；定时启动前做 A 股交易日闸门（休市跳过，见 [ashare-trading-day-gate.md](./ashare-trading-day-gate.md)）
 - 手动：`workflow_dispatch`（手动触发）可改 mode / from_pool / etf_code，**不**做交易日闸门
 - **不会**自动 `--apply-official`；纠偏需本地显式确认
 - 退出码：仅 **价差 mismatch** 或整次失败 → 非 0；个别源瞬时断连但已有有效比对 → 0（summary 仍可能 `partial`）
