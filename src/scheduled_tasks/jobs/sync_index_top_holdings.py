@@ -1,4 +1,4 @@
-"""把跟踪指数的前十大权重写入 index_top_holdings。中证官网 14 只，国证官网 2 只。
+"""把跟踪指数的前十大权重写入 index_top_holdings。中证官网 14 只，国证官网 1 只。
 
 网站（stock-charts）只读这张表画「前十大持仓」。官网只给最新一期，漏掉的那一天事后补不回来，
 所以每个交易日晚上由数据库闹钟叫几遍，第二天早上再补一回。要哪一天的日期由闹钟
@@ -57,8 +57,8 @@ INDEX_HOLDING_SPECS: tuple[tuple[str, str], ...] = (
     ("000993.SH", CSINDEX_PRICE_SOURCE),
     ("399975.SZ", CSINDEX_PRICE_SOURCE),
     ("930955.CSI", CSINDEX_PRICE_SOURCE),
-    # 创业板指、创业板R 不在中证官网的样本里，走国证官网
-    ("399006.SZ", CNINDEX_PRICE_SOURCE),
+    # 创业板R 不在中证官网的样本里，走国证官网。创业板指和它成分相同、国证的回包又不回显是哪只，
+    # 所以国证这边只留创业板R 这一只
     ("399606.SZ", CNINDEX_PRICE_SOURCE),
     ("000300.SH", CSINDEX_PRICE_SOURCE),
     ("000852.SH", CSINDEX_PRICE_SOURCE),

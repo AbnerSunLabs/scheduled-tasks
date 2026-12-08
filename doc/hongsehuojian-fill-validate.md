@@ -61,7 +61,7 @@ python3 -m scheduled_tasks.jobs.sync_hongsehuojian_fill_validate --mode=full
 
 红色火箭估值窗口：`max`（全量，偏周频）、`last_10_years`（近 10 年日频）、`last_5_years`。
 
-GHA：`同步指数估值到 Supabase`（工作日北京约 19:15；默认沪深 300；仅 Bark 通知）。
+GHA：`同步指数估值到 Supabase`（工作日北京约 19:30；默认沪深 300；仅 Bark 通知）。
 
 官网交叉校验见 [official-cross-check.md](./official-cross-check.md)。
 

@@ -6,6 +6,8 @@ GitHub Actions 定时任务：将 **Yahoo Finance（yfinance）** ETF 日 K、�
 
 本仓库独立于 `stock-view` / `stock-charts`。旧指数日线表 `index_daily_prices` 已删除；`index_daily_metrics` 存收盘/PE/PB（Phase 1 主跑沪深 300）。红色火箭 job `sync_hongsehuojian_fill_validate` 可刷新 `index_valuation` 与 `index_daily_metrics` PE/PB。表结构见 [doc/supabase-schema.md](./doc/supabase-schema.md)。
 
+> 闹钟时点：全部闹钟只用这几个北京时间——工作日 09:40、10:40、16:00、19:30、20:30、21:30，周日 10:00、11:00。能同时跑的任务放在同一个时点；只有官网双源校验要等取数的结果，所以排在其后一档。只许在这些时点上登记闹钟，由 `tests/test_alarm_slots.py` 守着，要加时点先改它。场外基金净值还没上线，它的闹钟不在其内。
+
 ## 当前范围
 
 ### ETF 日 K
@@ -14,12 +16,12 @@ GitHub Actions 定时任务：将 **Yahoo Finance（yfinance）** ETF 日 K、�
 - 写入 `etf_daily`：不复权 OHLCV + 前/后复权 OHLC + `price_source='yfinance'`；已官网纠偏（`sse`/`szse`）的行不覆盖。
 - 写入 `sync_runs`（`job_name=sync_etf_kline_yfinance`）。
 - 模式：`full` / `incremental` / `adj_check`。
-- 闹钟：工作日北京 09:40 / 10:40 补前一交易日收盘；16:00 / 16:30 / 17:00 试写当日日 K，沪深300ETF 当天收盘已在库里就不再叫。这两档带日期，休市跳过。周日 10:00 / 11:00 做复权巡检，当天已经成功跑过就不再叫。
+- 闹钟：工作日北京 09:40 / 10:40 补前一交易日收盘；16:00 试写当日日 K，没拿到时 19:30 / 20:30 / 21:30 再试，沪深300ETF 当天收盘已在库里就不再叫。这几档都带日期，休市跳过。周日 10:00 / 11:00 做复权巡检，当天已经成功跑过就不再叫。
 
 ### 指数估值（红色火箭）
 
 - 数据源：华夏基金「红色火箭」站内 `fundex-quote` JSON（**非官方**）。
-- 闹钟：工作日北京 19:15 / 20:15 / 21:15。沪深300估值快照已经是当天就不再叫。带日期，休市跳过。
+- 闹钟：工作日北京 19:30 / 20:30 / 21:30，和指数收盘同一组时点。沪深300估值快照已经是当天就不再叫。带日期，休市跳过。
 - Phase 1 默认：`510300` / `000300.SH`；`valuation-only`。
 - 写入：
   - `index_valuation`：当日 PE + 5y/10y 均值快照
@@ -43,12 +45,12 @@ GitHub Actions 定时任务：将 **Yahoo Finance（yfinance）** ETF 日 K、�
 ### 指数前十大持仓
 
 - 中证官网 `weight/top10new` 14 只：中证500 `000905.SH`、中证红利 `000922.SH`、中证医疗 `399989.SZ`、全指医药 `000991.SH`、全指消费 `000990.SH`、内地消费 `000942.SH`、中证细分食品饮料 `000815.SH`、中证传媒 `399971.SZ`、全指信息 `000993.SH`、证券公司 `399975.SZ`、中证红利低波动100 `930955.CSI`、沪深300 `000300.SH`、中证1000 `000852.SH`、中证A500 `000510.SH`。
-- 国证官网 `sample-detail/detail` 2 只：创业板指 `399006.SZ`、创业板R `399606.SZ`（两者成分相同）。
+- 国证官网 `sample-detail/detail` 1 只：创业板R `399606.SZ`。官网的成分明细不回显指数，创业板指和它成分相同、两次请求的回包一模一样，所以国证这边只留这一只。
 - 每只指数每个数据日十行写进 `index_top_holdings`，数据日用官网给出的那一天。官网只给最新一期，所以每个交易日都要当天拿到；过了次日早上还没拿到的，事后补不回来。
 - 名单在 `src/scheduled_tasks/jobs/sync_index_top_holdings.py` 的 `INDEX_HOLDING_SPECS`，和网站仓库（stock-charts）的持仓名单一致。加一只、减一只时要改三处：这里的名单、网站仓库的名单、闹钟迁移 `20261207_dispatch_index_top_holdings_from_db.sql` 里判断「到齐了」用的名单和只数，改完在线上库重新执行那份迁移（有测试核对任务名单和闹钟名单一致）。恒生、标普的官网不给权重，不在名单里。
 - 写入前复核：正好十条、名次 1 到 10 各一条且权重从大到小、权重都大于 0 且不超过 100%、合计不超过 100%（留舍入误差），通过了才整批替换这只指数这个数据日的十行；库里这一期和要写的逐行相同就不动它。单只失败只回滚这一只。
 - 入口：`python -m scheduled_tasks.jobs.sync_index_top_holdings`。不带 `SESSION_DATE`（手点运行）时，官网最新的一期写进去就算完成。
-- 闹钟在数据库里：工作日北京时间 20:30、21:30、22:30 拿当天的，16 只这一天的十行都到齐了就不再叫；次日 08:30 再补一回前一个工作日的那一期，由闹钟把那一天写进日期，休市由闸门跳过。官网还没换到那一天的，这一档算没完成，下一档再试。
+- 闹钟在数据库里：工作日北京时间 19:30、20:30、21:30 拿当天的，15 只这一天的十行都到齐了就不再叫；次日 09:40、10:40 再补一回前一个工作日的那一期，由闹钟把那一天写进日期，休市由闸门跳过。官网还没换到那一天的，这一档算没完成，下一档再试。
 
 ### 场外基金单位净值
 
@@ -60,7 +62,7 @@ GitHub Actions 定时任务：将 **Yahoo Finance（yfinance）** ETF 日 K、�
 ### 官网双源校验
 
 - 上交所（ETF）+ 中证（指数）vs 库；默认只比对告警，`--apply-official --yes` 才纠偏；纠偏后主写不覆盖不复权 OHLC，`adj_check` 仍可刷复权列。
-- 闹钟：工作日北京 20:00 / 21:00。当天已经成功比对过就不再叫。带日期，休市跳过。
+- 闹钟：工作日北京 20:30 / 21:30，排在估值取数的下一档（它要比对估值写进库的结果）。当天已经成功比对过就不再叫。带日期，休市跳过。
 - 入口：`python -m scheduled_tasks.jobs.sync_official_cross_check`（见 [doc/official-cross-check.md](doc/official-cross-check.md)）
 
 ### 共享 RLS（历史 cockpit migration）
@@ -132,7 +134,7 @@ python3 -m scheduled_tasks.jobs.sync_etf_kline_yfinance \
 # 单独执行，不要再套 --single-transaction。
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   -f src/scheduled_tasks/models/migrations/20261207_index_top_holdings.sql &&
-# 回填前先确认 indices 里这 16 只父记录都在。基线不播种指数行；
+# 回填前先确认 indices 里这 15 只父记录都在。基线不播种指数行；
 # 收盘任务 sync_index_levels 拉到数据后才会补上。创业板R 399606.SZ 只在收盘名单里，
 # 回填前要先成功跑过一次指数收盘同步，否则外键会整只回滚。
 # 回填放在启用闹钟之前，避免和自动任务同时写同一期。
@@ -143,6 +145,15 @@ python3 -m scheduled_tasks.jobs.sync_index_top_holdings &&
 # 取消旧档和重新登记在同一个事务里。单独执行，不要再套 --single-transaction。
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   -f src/scheduled_tasks/models/migrations/20261207_dispatch_index_top_holdings_from_db.sql
+```
+
+8. **把闹钟统一到一组时点**（已经按旧时点登记过闹钟的库执行一次）：
+
+```bash
+# 只改登记的时间，各个任务「今天做过了就不再叫」的判断不动。
+# 取消旧档和重新登记在同一个事务里，可重跑。单独执行，不要再套 --single-transaction。
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -f src/scheduled_tasks/models/migrations/20261208_unify_alarm_slots.sql
 ```
 
 ## 本地运行
@@ -173,7 +184,7 @@ select max(trade_date), count(*) filter (where pe_ttm is not null)
 from index_daily_metrics where index_code = '000300.SH';
 select to_regclass('public.fx_rates');  -- 期望 null
 
--- 指数前十大持仓：每个数据日应是 16 只 × 10 行
+-- 指数前十大持仓：每个数据日应是 15 只 × 10 行
 select as_of_date, count(distinct index_code) as indices, count(*) as rows
 from index_top_holdings
 group by as_of_date

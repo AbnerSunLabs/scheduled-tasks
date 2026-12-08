@@ -132,7 +132,7 @@ create index if not exists fund_nav_daily_nav_date_idx
   on fund_nav_daily (nav_date desc);
 
 -- 指数前十大持仓。主写：sync_index_top_holdings（一只指数一个数据日整批替换）。页面只读。
--- 当前 16 只：中证官网 14 只、国证官网 2 只。列注释见 migrations/20261207_index_top_holdings.sql。
+-- 当前 15 只：中证官网 14 只、国证官网 1 只。列注释见 migrations/20261207_index_top_holdings.sql。
 -- 建表、索引、行级安全和只读授权放在同一个语句里：新库只跑这份基线时，不会留下一张匿名角色还能写的表。
 -- 没有 anon / authenticated 角色的库（不是 Supabase）跳过权限，仍要再跑那份迁移。
 do $index_top_holdings$

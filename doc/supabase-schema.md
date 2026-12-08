@@ -30,7 +30,7 @@ RLS：
 | 表   | `indices`                | 指数元数据（Live 另有估值可用性状态列）              | 红色火箭可 ensure 单行                             |
 | 表   | `index_daily_metrics`    | 指数日指标（收盘点位 / PE TTM / PB）                 | 红色火箭写估值；`sync_index_levels` 写跟踪指数收盘 |
 | 表   | `index_industry_weights` | 指数行业权重（申万分级）                             | **红色火箭主写**                                   |
-| 表   | `index_top_holdings`     | 指数前十大持仓（每只指数每个数据日十行，当前 16 只） | **主写** `sync_index_top_holdings`                 |
+| 表   | `index_top_holdings`     | 指数前十大持仓（每只指数每个数据日十行，当前 15 只） | **主写** `sync_index_top_holdings`                 |
 | 表   | `sync_runs`              | 同步任务执行记录（含 `meta`）                        | **写入**                                           |
 | 表   | `etf_pool`               | ETF 当前池（PK=`etf_code`，非历史快照）              | **只读**                                           |
 | 表   | `etf_daily`              | ETF 日行情（OHLC + volume + 前/后复权 + 来源）       | **主写**                                           |
@@ -247,7 +247,7 @@ erDiagram
 ### `index_top_holdings` — 指数前十大持仓
 
 > DDL 见 `schema.sql` 与 `migrations/20261207_index_top_holdings.sql`。两处都把建表和公开读权限放在同一步里。
-> 每只指数每个数据日十行，同一期的证券代码不重复；当前 16 只：中证官网 14 只、国证官网 2 只。名单在 `sync_index_top_holdings.py` 的 `INDEX_HOLDING_SPECS`。回填前 `indices` 里要已有这 16 只父记录（收盘同步会补上，基线不播种）。
+> 每只指数每个数据日十行，同一期的证券代码不重复；当前 15 只：中证官网 14 只、国证官网 1 只。国证的成分明细不回显指数，创业板指和创业板R 的回包一模一样，所以国证这边只留创业板R。名单在 `sync_index_top_holdings.py` 的 `INDEX_HOLDING_SPECS`。回填前 `indices` 里要已有这 15 只父记录（收盘同步会补上，基线不播种）。
 
 | 列名 | 类型 | 约束 | 说明 |
 | --- | --- | --- | --- |
@@ -271,7 +271,7 @@ erDiagram
 
 **权限：** `anon`、`authenticated` 只有 SELECT。Supabase 默认把 `public` 下新表的全部表权限给这两个角色，迁移里全部收回、只留 SELECT，和只放读的行级安全是两道防线。收回和重新授予写在同一个语句块里，重跑迁移不会出现短暂读不到的空档。写入只走 `sync_index_top_holdings`（`DATABASE_URL` 连接）。
 
-**闹钟：** `migrations/20261207_dispatch_index_top_holdings_from_db.sql`，工作日北京时间 20:30 / 21:30 / 22:30 拿当天的，08:30 补前一工作日的那一期；16 只指数这一天都是十行、且十个证券代码互不相同，才不再叫。回填完成后再启用闹钟。
+**闹钟：** `migrations/20261207_dispatch_index_top_holdings_from_db.sql`，工作日北京时间 19:30 / 20:30 / 21:30 拿当天的（和其他定时任务同一组时点），09:40 / 10:40 补前一工作日的那一期；15 只指数这一天都是十行、且十个证券代码互不相同，才不再叫。回填完成后再启用闹钟。
 
 ### 视图 `index_latest_snapshot`
 
@@ -453,7 +453,7 @@ psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260807_grid_stra
 # 新库基线已经带上这张表和只读权限；已有库靠这一份补上。
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20261207_index_top_holdings.sql &&
 # 启用闹钟之前先做完回填，顺序同 README 第 7 步：
-# indices 里 16 只父记录都要在（基线不播种；收盘同步补上。399606.SZ 要先成功跑过一次指数收盘，否则外键会整只回滚），
+# indices 里 15 只父记录都要在（基线不播种；收盘同步补上。399606.SZ 要先成功跑过一次指数收盘，否则外键会整只回滚），
 # 再把官网当前这一期写进去。缺了这一步，闹钟启用后网站仍要等到下一档才看得到已有快照。
 # 回填退出码不是 0 就停在这里，整块粘贴也不会继续登记闹钟。后面的其他迁移不受影响。
 python3 -m scheduled_tasks.jobs.sync_index_top_holdings &&
@@ -462,6 +462,9 @@ python3 -m scheduled_tasks.jobs.sync_index_top_holdings &&
 # pg_cron、pg_net，20261108_dispatch_remaining_jobs_from_db.sql 建了 private.github_workflow_dispatch。
 # 这份自己有事务（取消旧档和重新登记一起提交）。单独执行，不要再套 --single-transaction。
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20261207_dispatch_index_top_holdings_from_db.sql
+# 把闹钟统一到一组时点（已经按旧时点登记过闹钟的库）。只改登记的时间，自己有事务。
+# 单独执行，不要再套 --single-transaction。时点名单见 README 开头，由 tests/test_alarm_slots.py 守着。
+psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20261208_unify_alarm_slots.sql
 # 下线汇率表（幂等；Live 若已 drop 则为 no-op）
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260721_drop_fx_rates.sql
 
@@ -577,7 +580,7 @@ select to_regclass('public.fx_rates');  -- 期望 null
 ```
 
 ```sql
--- 指数前十大持仓：每个数据日应是 16 只 × 10 行；哪一天不满就是哪几只还没拿到
+-- 指数前十大持仓：每个数据日应是 15 只 × 10 行；哪一天不满就是哪几只还没拿到
 select as_of_date, count(distinct index_code) as indices, count(*) as rows
 from index_top_holdings
 group by as_of_date

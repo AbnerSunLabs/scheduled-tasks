@@ -1,0 +1,193 @@
+{
+  "code": 200,
+  "message": "",
+  "data": {
+    "total": 20,
+    "rows": [
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300750",
+        "secname": "宁德时代",
+        "trade": "工业",
+        "weight": "13.4"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300308",
+        "secname": "中际旭创",
+        "trade": "电信业务",
+        "weight": "8.85"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300059",
+        "secname": "东方财富",
+        "trade": "金融",
+        "weight": "5.83"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300502",
+        "secname": "新易盛",
+        "trade": "电信业务",
+        "weight": "5.61"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300760",
+        "secname": "迈瑞医疗",
+        "trade": "医药卫生",
+        "weight": "2.85"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300124",
+        "secname": "汇川技术",
+        "trade": "工业",
+        "weight": "2.7"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300604",
+        "secname": "长川科技",
+        "trade": "信息技术",
+        "weight": "2.58"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300274",
+        "secname": "阳光电源",
+        "trade": "工业",
+        "weight": "2.46"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300498",
+        "secname": "温氏股份",
+        "trade": "主要消费",
+        "weight": "2.36"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300408",
+        "secname": "三环集团",
+        "trade": "信息技术",
+        "weight": "2.18"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300394",
+        "secname": "天孚通信",
+        "trade": "电信业务",
+        "weight": "--"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300476",
+        "secname": "胜宏科技",
+        "trade": "信息技术",
+        "weight": "--"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300014",
+        "secname": "亿纬锂能",
+        "trade": "工业",
+        "weight": "--"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300033",
+        "secname": "同花顺",
+        "trade": "信息技术",
+        "weight": "--"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "301308",
+        "secname": "江波龙",
+        "trade": "信息技术",
+        "weight": "--"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300666",
+        "secname": "江丰电子",
+        "trade": "信息技术",
+        "weight": "--"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300054",
+        "secname": "鼎龙股份",
+        "trade": "信息技术",
+        "weight": "--"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300433",
+        "secname": "蓝思科技",
+        "trade": "信息技术",
+        "weight": "--"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300759",
+        "secname": "康龙化成",
+        "trade": "医药卫生",
+        "weight": "--"
+      },
+      {
+        "dateStr": "2026-12-07",
+        "indexcode": null,
+        "indexname": null,
+        "seccode": "300857",
+        "secname": "协创数据",
+        "trade": "信息技术",
+        "weight": "--"
+      }
+    ],
+    "status": false,
+    "msg": null
+  },
+  "total": 100,
+  "sampleDate": ""
+}

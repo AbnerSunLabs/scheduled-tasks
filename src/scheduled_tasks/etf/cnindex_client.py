@@ -1,13 +1,16 @@
 """国证指数官网 — 前十大权重（主写 ``index_top_holdings``）。
 
 接口（非公开 SLA，可能改版）：
-``GET https://www.cnindex.com.cn/sample-detail/detail?indexcode=399006&pageNum=1&rows=20&isFirstCall=1``
+``GET https://www.cnindex.com.cn/sample-detail/detail?indexcode=399606&pageNum=1&rows=20&isFirstCall=1``
 要带 ``X-Requested-With: XMLHttpRequest``。传 ``dateStr`` 月份参数不生效，只能拿到最新一期。
 
 响应 ``data.rows`` 固定是最新一个数据日的 20 行：前 10 行的 ``weight`` 是数字字符串，之后是 ``--``。
 每行有 ``dateStr``（数据日）、``seccode``、``secname``、``trade``（国证行业）。
-回包和上面说的不一样（日期不是 ISO 写法、有权重却没有代码或简称、权重是别的写法）时报错，
-不悄悄跳过：跳过一行再顺位往前顶，写进库的名次就是错的。
+回包不回显指数：每行的 ``indexcode``、``indexname`` 都是 ``null``（原样录下的回包见
+``tests/fixtures/cnindex_sample_detail_399606.json``），所以是哪只指数以请求地址为准。
+回包和上面说的不一样时报错，不悄悄跳过：跳过一行再顺位往前顶，写进库的名次就是错的。
+不一样的情形有：日期不是 ISO 写法、有权重却没有代码或简称、权重是别的写法、
+带的指数代码不是请求的那只。
 """
 
 from __future__ import annotations
@@ -110,12 +113,17 @@ def _status(payload: Any) -> str:
 
 
 def _cnindex_identity(item: dict[str, Any], position: int, expected: str) -> None:
-    """回包里的指数代码必须就是请求的那一只。缺了或是别的指数都报错，不用请求代码盖过去。"""
-    bare = str(item.get("indexcode") or "").strip().upper().split(".", 1)[0]
+    """回包带了指数代码，就必须是请求的那一只，是别的指数就报错。
+
+    官网的成分明细不回显指数，真实回包里这一栏是 ``null``，所以为空时不拦：请求地址写的是哪只，
+    就当是哪只。哪天官网开始回显指数代码，这道核对立刻生效。
+    """
+    raw = item.get("indexcode")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return
+    bare = str(raw).strip().upper().split(".", 1)[0]
     if bare != expected:
-        raise ValueError(
-            f"cnindex row {position}: indexcode {item.get('indexcode')!r} does not match {expected}"
-        )
+        raise ValueError(f"cnindex row {position}: indexcode {raw!r} does not match {expected}")
 
 
 def _cnindex_text(value: Any, position: int, label: str) -> str:
@@ -199,7 +207,7 @@ def fetch_index_top10(
 ) -> dict[str, Any] | None:
     """拉取一只国证指数的前十大权重（官网只给最新一期）。
 
-    ``index_code`` 用带后缀的写法，如 ``399006.SZ``。
+    ``index_code`` 用带后缀的写法，如 ``399606.SZ``。
     """
     code = to_cnindex_code(index_code)
     query = urllib.parse.urlencode({"pageNum": "1", "rows": "20", "isFirstCall": "1"})
