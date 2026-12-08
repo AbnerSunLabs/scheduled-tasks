@@ -1,0 +1,33 @@
+README.md
+  s_4c702d7ac1f4cd::t_6de771ea5f71c7 9-11,26,67
+doc/hongsehuojian-fill-validate.md
+  s_4c702d7ac1f4cd::t_919fef76921212 64
+doc/official-cross-check.md
+  s_4c702d7ac1f4cd::t_a3c0c620554573 50
+src/scheduled_tasks/etf/cnindex_client.py
+  s_4c702d7ac1f4cd::t_dfd668624ef565 142-143
+src/scheduled_tasks/jobs/sync_index_top_holdings.py
+  s_4c702d7ac1f4cd::t_f5278238ffcc74 4
+src/scheduled_tasks/models/migrations/20261208_unify_alarm_slots.sql
+  s_4c702d7ac1f4cd::t_405871551c2ccd 4-9,28-29,44-46
+tests/test_alarm_slots.py
+  s_4c702d7ac1f4cd::t_9bbf86595154e2 3-4,13-14,23,25,27,48-54,78-81,84,86-90,93-96,98-134,141-142,146-150,156-160,162,166-167,173-184,186-207
+tests/test_index_top_holdings.py
+  s_4c702d7ac1f4cd::t_296408521fb4b8 432-451,1033
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "170a70bd02d73825340403e6f569f82db4166859",
+  "prompts": {},
+  "sessions": {
+    "s_4c702d7ac1f4cd": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_4c702d7ac1f4cd",
+        "model": "unknown"
+      },
+      "human_author": "AbnerSun <sunyujiejohn@sina.com>"
+    }
+  }
+}
