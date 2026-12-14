@@ -99,15 +99,11 @@ create table if not exists etf_daily (
   close numeric not null,
   volume numeric,
   updated_at timestamptz not null default now(),
-  -- 不复权 open/high/low/close；*_qfq 前复权；*_hfq 后复权
+  -- 不复权 open/high/low/close；*_qfq 前复权
   open_qfq numeric(18, 4),
   high_qfq numeric(18, 4),
   low_qfq numeric(18, 4),
   close_qfq numeric(18, 4),
-  open_hfq numeric(18, 4),
-  high_hfq numeric(18, 4),
-  low_hfq numeric(18, 4),
-  close_hfq numeric(18, 4),
   -- 仅表示不复权 OHLCV 写入来源；adj_check 不更新本列
   price_source text,
   primary key (etf_code, trade_date)

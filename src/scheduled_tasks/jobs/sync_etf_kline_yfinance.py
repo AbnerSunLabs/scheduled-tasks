@@ -12,6 +12,7 @@ import time
 import traceback
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from datetime import time as dt_time
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,6 @@ from scheduled_tasks.db import (
     fetch_etf_pool,
     finish_sync_run,
     get_etf_anchor_qfq,
-    get_etf_hfq_scale,
     get_etf_max_trade_date,
     update_etf_adj_columns,
     upsert_etf_daily_bars,
@@ -32,10 +32,11 @@ from scheduled_tasks.db import (
 from scheduled_tasks.etf.yfinance_client import (
     DEFAULT_HISTORY_START,
     build_adj_only,
-    build_three_adjustments,
+    build_daily_bars,
     fetch_anchor_close_qfq,
     fetch_kline_bundle,
 )
+from scheduled_tasks.market.ashare_trading_day import SHANGHAI_TZ
 
 JOB_NAME = "sync_etf_kline_yfinance"
 EXCLUDED_CODES = frozenset({"512660", "159992"})
@@ -44,9 +45,29 @@ ETF_CODE_RE = re.compile(r"^\d{6}$")
 SUMMARY_PATH = Path("artifacts/sync_etf_kline_summary.json")
 DEFAULT_LOOKBACK_DAYS = 5
 DEFAULT_ADJ_EPSILON = 0.001
+# A 股 15:00 收盘后留 5 分钟缓冲，盘中绝不写入当天未定稿日 K
+ASHARE_CLOSE_FINALIZE = dt_time(15, 5)
 # Yahoo 对连续拉取较敏感；标的间稍作间隔降低限流概率
 INTER_SYMBOL_DELAY_SEC = 2.0
 PRICE_SOURCE = "yfinance"
+
+
+def resolve_effective_end(
+    cli_end: date | None,
+    *,
+    now: datetime | None = None,
+) -> date:
+    """计算有效截止日（上海时区）；盘中（15:05 前）封顶到昨天，防止写入盘中价。"""
+    current = now or datetime.now(tz=SHANGHAI_TZ)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=SHANGHAI_TZ)
+    else:
+        current = current.astimezone(SHANGHAI_TZ)
+    today_sh = current.date()
+    target = cli_end or today_sh
+    if current.time() < ASHARE_CLOSE_FINALIZE and target >= today_sh:
+        return today_sh - timedelta(days=1)
+    return target
 
 
 @dataclass
@@ -180,11 +201,14 @@ def _compute_start(
     lookback_days: int,
     cli_start: date | None,
     mode: str,
+    end: date | None = None,
 ) -> date:
     if mode == "full" or last_date is None:
         start = DEFAULT_HISTORY_START
     else:
-        start = max(DEFAULT_HISTORY_START, last_date - timedelta(days=lookback_days))
+        # 历史回补指定了早于库内最新日的 --end 时，按 end 回看，避免 start > end 直接跳过
+        anchor = min(last_date, end) if end is not None else last_date
+        start = max(DEFAULT_HISTORY_START, anchor - timedelta(days=lookback_days))
     if cli_start is not None:
         start = max(start, cli_start)
     return start
@@ -199,34 +223,36 @@ def _sync_full_or_incremental_one(
     cli_start: date | None,
     cli_end: date | None,
     summary: SyncSummary,
+    require_end_date: bool = False,
 ) -> int:
     last_date = get_etf_max_trade_date(conn, etf_code)
     if mode == "incremental" and last_date is None:
         summary.backfill_codes.append(etf_code)
 
-    end = cli_end or date.today()
+    end = resolve_effective_end(cli_end)
+    if require_end_date and cli_end is not None and end < cli_end:
+        raise RuntimeError(
+            f"{etf_code}: target date {cli_end.isoformat()} is not closed yet "
+            f"(effective_end={end.isoformat()})"
+        )
     start = _compute_start(
         last_date=last_date,
         lookback_days=lookback_days,
         cli_start=cli_start,
         mode=mode,
+        end=end,
     )
     if start > end:
+        if require_end_date:
+            raise RuntimeError(
+                f"{etf_code}: invalid window start {start} > end {end} in strict mode"
+            )
         print(f"[etf] {etf_code}: start {start} > end {end}, skip")
         return 0
 
-    # incremental 近窗必须用库内全历史首日锚定，避免 hfq 随窗口漂移
-    hfq_scale: float | None = None
-    if mode == "incremental" and last_date is not None:
-        hfq_scale = get_etf_hfq_scale(conn, etf_code)
-        if hfq_scale is None:
-            raise RuntimeError(
-                f"{etf_code}: missing first-day close/close_qfq for hfq scale; run full first"
-            )
-
     print(f"[etf] {etf_code}: last={last_date} range={start}→{end} mode={mode}")
     df = fetch_kline_bundle(etf_code, start, end)
-    rows = build_three_adjustments(df, etf_code, hfq_scale=hfq_scale)
+    rows = [r for r in build_daily_bars(df, etf_code) if r["trade_date"] <= end]
 
     # 有效区间内空结果视为拉取失败，避免写入 0 行却记 success
     if not rows:
@@ -244,10 +270,15 @@ def _sync_full_or_incremental_one(
             )
 
     written = upsert_etf_daily_bars(conn, rows)
-    if rows:
-        max_d = max(r["trade_date"] for r in rows)
-        if summary.max_trade_date is None or max_d.isoformat() > summary.max_trade_date:
-            summary.max_trade_date = max_d.isoformat()
+    max_d = max(r["trade_date"] for r in rows)
+    if summary.max_trade_date is None or max_d.isoformat() > summary.max_trade_date:
+        summary.max_trade_date = max_d.isoformat()
+    conn.commit()
+    if require_end_date and max_d < end:
+        raise RuntimeError(
+            f"{etf_code}: kline for {end.isoformat()} is not published yet "
+            f"(latest={max_d.isoformat()})"
+        )
     return written
 
 
@@ -300,13 +331,7 @@ def _sync_adj_check_one(
             summary.detect_failed_codes.append(etf_code)
             return _finish_read("detect_failed")
 
-    # 后复权必须用库内全历史首日 scale；CLI --start 截窗时尤其不能用窗口首日重算
-    hfq_scale = get_etf_hfq_scale(conn, etf_code)
-    if hfq_scale is None:
-        summary.needs_full_codes.append(etf_code)
-        return _finish_read("needs_full")
-
-    end = cli_end or date.today()
+    end = resolve_effective_end(cli_end)
     start = DEFAULT_HISTORY_START
     if cli_start is not None:
         start = max(start, cli_start)
@@ -315,7 +340,7 @@ def _sync_adj_check_one(
         return _finish_read("skipped")
 
     df = fetch_kline_bundle(etf_code, start, end)
-    rows = build_adj_only(df, etf_code, hfq_scale=hfq_scale)
+    rows = [r for r in build_adj_only(df, etf_code) if r["trade_date"] <= end]
     if not rows:
         raise RuntimeError(
             f"{etf_code}: empty kline for adj_check range {start}→{end}"
@@ -366,11 +391,16 @@ def run_sync(args: argparse.Namespace) -> int:
             summary.snapshot_date_min = pool_meta.get("snapshot_date_min")
             summary.snapshot_date_max = pool_meta.get("snapshot_date_max")
 
+            session_date = getattr(args, "session_date", None)
             meta: dict[str, Any] = {
                 "mode": args.mode,
                 "lookback_days": args.lookback_days,
                 "adj_epsilon": args.adj_epsilon,
                 "force": bool(args.force),
+                "session_date": session_date.isoformat() if session_date is not None else None,
+                "backfill_prev_day": bool(getattr(args, "backfill_prev_day", False)),
+                "require_end_date": bool(getattr(args, "require_end_date", False)),
+                "end": args.end.isoformat() if args.end is not None else None,
                 "price_source": PRICE_SOURCE,
                 **pool_meta,
             }
@@ -388,6 +418,7 @@ def run_sync(args: argparse.Namespace) -> int:
                             cli_start=args.start,
                             cli_end=args.end,
                             summary=summary,
+                            require_end_date=bool(getattr(args, "require_end_date", False)),
                         )
                         conn.commit()
                         success_codes.append(etf_code)
@@ -495,7 +526,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=("full", "incremental", "adj_check"),
         required=True,
-        help="full=三种价全历史; incremental=近窗三种价; adj_check=除权检测后只刷复权列",
+        help=(
+            "full=全历史不复权+前复权; incremental=近窗不复权+前复权; "
+            "adj_check=除权检测后只刷前复权列"
+        ),
     )
     parser.add_argument("--start", type=str, default=None, help="全局 start 下限 YYYY-MM-DD")
     parser.add_argument("--end", type=str, default=None, help="end 日期 YYYY-MM-DD，默认今天")
@@ -520,7 +554,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="仅 adj_check：跳过检测，强制重刷 qfq/hfq",
+        help="仅 adj_check：跳过检测，强制重刷 qfq",
+    )
+    parser.add_argument(
+        "--require-end-date",
+        action="store_true",
+        help="要求每只标的拉取结果覆盖到有效 --end 交易日；未覆盖则记失败触发重试",
+    )
+    parser.add_argument(
+        "--session-date",
+        type=str,
+        default=None,
+        help="闹钟触发时的上海业务日期 YYYY-MM-DD（写入 sync_runs.meta 供闹钟判停）",
+    )
+    parser.add_argument(
+        "--backfill-prev-day",
+        action="store_true",
+        help="标记本次为早盘补前一交易日任务（写入 sync_runs.meta 供早盘闹钟判停）",
     )
     return parser
 
@@ -532,6 +582,7 @@ def main() -> None:
         parser.error("--force 仅可用于 --mode=adj_check")
     args.start = _parse_date(args.start)
     args.end = _parse_date(args.end)
+    args.session_date = _parse_date(args.session_date)
     raise SystemExit(run_sync(args))
 
 

@@ -1,4 +1,4 @@
--- 场外基金单位净值。当前同步 004752 与 502010。
+-- 场外基金单位净值。当前同步 004752、502010、022424 与 162412。
 -- 闹钟在库里：工作日北京 21:30 / 22:30 / 23:30 叫醒 sync-fund-nav.yml。
 -- 当天净值已经在库里就不再叫。令牌仍用 Vault：github_actions_dispatch_token。
 
@@ -48,15 +48,16 @@ set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   session_day date;
+  expected_codes constant text[] := array['004752', '502010', '022424', '162412'];
 begin
   session_day := (timezone('Asia/Shanghai', clock_timestamp()))::date;
 
   if (
     select count(distinct fund_code)
     from public.fund_nav_daily
-    where fund_code in ('004752', '502010')
+    where fund_code = any(expected_codes)
       and nav_date = session_day
-  ) = 2 then
+  ) = cardinality(expected_codes) then
     return;
   end if;
 

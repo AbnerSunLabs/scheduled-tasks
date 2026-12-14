@@ -42,6 +42,7 @@ from scheduled_tasks.etf.hongsehuojian_client import (
     fetch_index_industry_weights,
     fetch_index_pe_snapshot,
 )
+from scheduled_tasks.market.ashare_trading_day import shanghai_today
 
 JOB_NAME = "sync_hongsehuojian_fill_validate"
 SUMMARY_PATH = Path("artifacts/sync_hongsehuojian_fill_validate_summary.json")
@@ -104,10 +105,19 @@ def filter_unfinalized_closes(
     return out
 
 
-def clear_unfinalized_today_close(conn: Any, index_code: str, *, now: datetime | None = None) -> int:
+def clear_unfinalized_today_close(
+    conn: Any,
+    index_code: str,
+    *,
+    now: datetime | None = None,
+) -> int:
     """清掉盘中误写入的「今日收盘」行/字段。"""
     current = now or shanghai_now()
-    today = current.astimezone(SHANGHAI_TZ).date()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=SHANGHAI_TZ)
+    else:
+        current = current.astimezone(SHANGHAI_TZ)
+    today = current.date()
     if is_final_ashare_close_date(today, now=current):
         return 0
     with conn.cursor() as cur:
@@ -147,10 +157,6 @@ ETF_COMPARE_FIELDS = (
     "high_qfq",
     "low_qfq",
     "close_qfq",
-    "open_hfq",
-    "high_hfq",
-    "low_hfq",
-    "close_hfq",
 )
 
 VALUATION_COMPARE_FIELDS = (
@@ -314,6 +320,14 @@ def fill_and_validate_etf(
             )
 
 
+def _as_date(value: Any) -> date:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, datetime):
+        return value.date()
+    return date.fromisoformat(str(value)[:10])
+
+
 def refresh_index_valuation_snapshot(
     conn: Any,
     index_code: str,
@@ -322,9 +336,17 @@ def refresh_index_valuation_snapshot(
     epsilon: float,
     summary: SyncSummary,
 ) -> None:
-    """刷新 index_valuation；若库中已有旧快照则先比对再 upsert。"""
+    """刷新 index_valuation；若库中已有旧快照则先校验日期不回退、比对后再 upsert。"""
+    remote_td = _as_date(remote["trade_date"])
     existing = fetch_index_valuation(conn, index_code)
     if existing is not None:
+        if existing.get("trade_date") is not None:
+            existing_td = _as_date(existing["trade_date"])
+            if remote_td < existing_td:
+                raise RuntimeError(
+                    f"stale valuation snapshot for {index_code}: "
+                    f"remote {remote_td.isoformat()} < db {existing_td.isoformat()}"
+                )
         diffs: list[dict[str, Any]] = []
         for field_name in VALUATION_COMPARE_FIELDS:
             if values_mismatch(existing.get(field_name), remote.get(field_name), epsilon=epsilon):
@@ -342,9 +364,7 @@ def refresh_index_valuation_snapshot(
                     {
                         "kind": "index_valuation",
                         "code": index_code,
-                        "trade_date": remote["trade_date"].isoformat()
-                        if isinstance(remote["trade_date"], date)
-                        else str(remote["trade_date"]),
+                        "trade_date": remote_td.isoformat(),
                         "diffs": diffs,
                         "note": "snapshot refreshed after compare",
                     }
@@ -352,8 +372,7 @@ def refresh_index_valuation_snapshot(
 
     upsert_index_valuation(conn, remote)
     summary.valuation_upserted = True
-    td = remote["trade_date"]
-    summary.valuation_trade_date = td.isoformat() if isinstance(td, date) else str(td)
+    summary.valuation_trade_date = remote_td.isoformat()
     summary.valuation_current_pe_ttm = _as_float(remote.get("current_pe_ttm"))
     summary.valuation_pe_ttm_avg_5y = _as_float(remote.get("pe_ttm_avg_5y"))
     summary.valuation_pe_ttm_avg_10y = _as_float(remote.get("pe_ttm_avg_10y"))
@@ -367,16 +386,20 @@ def refresh_index_daily_metrics(
     time_interval: str = VALUATION_INTERVAL_RECENT,
     include_prices: bool = True,
     max_price_bars: int | None = None,
+    end: date | None = None,
 ) -> None:
     """拉取并 upsert 指数 PE/PB（及已收盘）日序列到 index_daily_metrics。"""
-    clear_unfinalized_today_close(conn, index_code)
+    if include_prices:
+        clear_unfinalized_today_close(conn, index_code)
     rows = fetch_index_daily_metrics_bundle(
         index_code,
         time_interval=time_interval,
         include_prices=include_prices,
         max_price_bars=max_price_bars,
+        end=end,
     )
-    rows = filter_unfinalized_closes(rows)
+    if include_prices:
+        rows = filter_unfinalized_closes(rows)
     summary.index_metric_rows = upsert_index_daily_metrics(conn, rows)
 
 
@@ -417,7 +440,8 @@ def run(
         raise ValueError(f"unsupported mode: {mode}")
     settings = load_settings()
     summary = SyncSummary(etf_code=etf_code, index_code=index_code)
-    codes = (etf_code, index_code)
+    codes = (index_code,) if mode == "valuation-only" else (etf_code, index_code)
+    error_code = index_code if mode == "valuation-only" else etf_code
     conn = connect(settings.database_url)
     run_id: int | None = None
     max_bars = None if mode == "full" else lookback_bars
@@ -433,7 +457,7 @@ def run(
                 "lookback_bars": lookback_bars if mode == "incremental" else None,
                 "valuation_time_interval": valuation_interval,
                 "epsilon": epsilon,
-                "end": (end or date.today()).isoformat(),
+                "end": (end or shanghai_today()).isoformat(),
             },
         )
         ensure_index_row(
@@ -451,15 +475,17 @@ def run(
                 conn, index_code, remote_weights, summary=summary
             )
 
-        # valuation-only 也拉近期收盘，避免「最新收盘」停在更早交易日。
-        price_bars = None if mode == "full" else (lookback_bars if mode == "incremental" else 60)
+        # valuation-only 只写估值（PE/PB），不写收盘，避免与 sync_index_levels（中证主源）互相覆盖
+        include_prices = mode != "valuation-only"
+        price_bars = None if mode == "full" else lookback_bars
         refresh_index_daily_metrics(
             conn,
             index_code,
             summary=summary,
             time_interval=valuation_interval,
-            include_prices=True,
+            include_prices=include_prices,
             max_price_bars=price_bars,
+            end=end,
         )
         remote_val = fetch_index_pe_snapshot(index_code)
         refresh_index_valuation_snapshot(
@@ -467,15 +493,32 @@ def run(
         )
 
         conn.commit()
-        summary.success_count = 1
-        summary.status = "success"
-        finish_sync_run(
-            conn,
-            run_id,
-            success_codes=[etf_code, index_code],
-            failures=[],
-            meta=summary.to_dict(),
-        )
+        val_td = _as_date(remote_val["trade_date"])
+        if end is not None and val_td < end:
+            msg = (
+                f"valuation for {end.isoformat()} is not published yet "
+                f"(latest={val_td.isoformat()})"
+            )
+            summary.failure_count = 1
+            summary.status = "failed"
+            summary.error_summary.append({"code": index_code, "error": msg})
+            finish_sync_run(
+                conn,
+                run_id,
+                success_codes=[],
+                failures=[{"code": index_code, "error": msg}],
+                meta=summary.to_dict(),
+            )
+        else:
+            summary.success_count = 1
+            summary.status = "success"
+            finish_sync_run(
+                conn,
+                run_id,
+                success_codes=list(codes),
+                failures=[],
+                meta=summary.to_dict(),
+            )
     except Exception as exc:  # noqa: BLE001
         conn.rollback()
         summary.failure_count = 1
@@ -484,13 +527,16 @@ def run(
             {"error": str(exc), "traceback": traceback.format_exc()[-2000:]}
         )
         if run_id is not None:
-            finish_sync_run(
-                conn,
-                run_id,
-                success_codes=[],
-                failures=[{"code": etf_code, "error": str(exc)}],
-                meta=summary.to_dict(),
-            )
+            try:
+                finish_sync_run(
+                    conn,
+                    run_id,
+                    success_codes=[],
+                    failures=[{"code": error_code, "error": str(exc)}],
+                    meta=summary.to_dict(),
+                )
+            except Exception:  # noqa: BLE001
+                conn.rollback()
         raise
     finally:
         conn.close()

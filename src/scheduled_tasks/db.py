@@ -303,28 +303,6 @@ def get_etf_anchor_qfq(
     return row["trade_date"], float(close_qfq) if close_qfq is not None else None
 
 
-def get_etf_hfq_scale(conn: Connection[dict[str, Any]], etf_code: str) -> float | None:
-    """全历史首日 close/close_qfq，供 incremental / adj_check 固定后复权锚定。"""
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            select close, close_qfq
-            from public.etf_daily
-            where etf_code = %s
-              and close is not null
-              and close_qfq is not null
-              and close_qfq <> 0
-            order by trade_date asc
-            limit 1
-            """,
-            (etf_code,),
-        )
-        row = cur.fetchone()
-    if not row:
-        return None
-    return float(row["close"]) / float(row["close_qfq"])
-
-
 def count_etf_rows(conn: Connection[dict[str, Any]], etf_code: str) -> int:
     with conn.cursor() as cur:
         cur.execute(
@@ -375,13 +353,11 @@ def upsert_etf_daily_bars(
               etf_code, trade_date,
               open, high, low, close, volume,
               open_qfq, high_qfq, low_qfq, close_qfq,
-              open_hfq, high_hfq, low_hfq, close_hfq,
               price_source, updated_at
             ) values (
               %(etf_code)s, %(trade_date)s,
               %(open)s, %(high)s, %(low)s, %(close)s, %(volume)s,
               %(open_qfq)s, %(high_qfq)s, %(low_qfq)s, %(close_qfq)s,
-              %(open_hfq)s, %(high_hfq)s, %(low_hfq)s, %(close_hfq)s,
               %(price_source)s, now()
             )
             on conflict (etf_code, trade_date) do update
@@ -394,10 +370,6 @@ def upsert_etf_daily_bars(
                 high_qfq = coalesce(excluded.high_qfq, etf_daily.high_qfq),
                 low_qfq = coalesce(excluded.low_qfq, etf_daily.low_qfq),
                 close_qfq = coalesce(excluded.close_qfq, etf_daily.close_qfq),
-                open_hfq = coalesce(excluded.open_hfq, etf_daily.open_hfq),
-                high_hfq = coalesce(excluded.high_hfq, etf_daily.high_hfq),
-                low_hfq = coalesce(excluded.low_hfq, etf_daily.low_hfq),
-                close_hfq = coalesce(excluded.close_hfq, etf_daily.close_hfq),
                 price_source = excluded.price_source,
                 updated_at = now()
             where coalesce(etf_daily.price_source, '')
@@ -428,10 +400,6 @@ def update_etf_adj_columns(
                 high_qfq = coalesce(%(high_qfq)s, high_qfq),
                 low_qfq = coalesce(%(low_qfq)s, low_qfq),
                 close_qfq = coalesce(%(close_qfq)s, close_qfq),
-                open_hfq = coalesce(%(open_hfq)s, open_hfq),
-                high_hfq = coalesce(%(high_hfq)s, high_hfq),
-                low_hfq = coalesce(%(low_hfq)s, low_hfq),
-                close_hfq = coalesce(%(close_hfq)s, close_hfq),
                 updated_at = now()
             where etf_code = %(etf_code)s
               and trade_date = %(trade_date)s
@@ -474,17 +442,17 @@ def update_index_valuation_pe_official(
     trade_date: date,
     current_pe_ttm: float,
 ) -> int:
-    """官网纠偏：仅 UPDATE 已有估值快照的当日 PE（不改 5y/10y）。"""
+    """官网纠偏：仅 UPDATE 同一交易日已有估值快照的当日 PE（不改 5y/10y）。"""
     with conn.cursor() as cur:
         cur.execute(
             """
             update public.index_valuation
             set current_pe_ttm = %s,
-                trade_date = %s,
                 updated_at = now()
             where tracking_index_code = %s
+              and trade_date = %s
             """,
-            (current_pe_ttm, trade_date, tracking_index_code),
+            (current_pe_ttm, tracking_index_code, trade_date),
         )
         return cur.rowcount
 
@@ -504,7 +472,6 @@ def fetch_etf_daily_rows(
               etf_code, trade_date,
               open, high, low, close, volume,
               open_qfq, high_qfq, low_qfq, close_qfq,
-              open_hfq, high_hfq, low_hfq, close_hfq,
               price_source
             from public.etf_daily
             where etf_code = %s
@@ -530,13 +497,11 @@ def insert_etf_daily_bars_ignore_conflict(
               etf_code, trade_date,
               open, high, low, close, volume,
               open_qfq, high_qfq, low_qfq, close_qfq,
-              open_hfq, high_hfq, low_hfq, close_hfq,
               price_source, updated_at
             ) values (
               %(etf_code)s, %(trade_date)s,
               %(open)s, %(high)s, %(low)s, %(close)s, %(volume)s,
               %(open_qfq)s, %(high_qfq)s, %(low_qfq)s, %(close_qfq)s,
-              %(open_hfq)s, %(high_hfq)s, %(low_hfq)s, %(close_hfq)s,
               %(price_source)s, now()
             )
             on conflict (etf_code, trade_date) do nothing
@@ -589,7 +554,10 @@ def upsert_index_valuation(
     conn: Connection[dict[str, Any]],
     row: dict[str, Any],
 ) -> None:
-    """刷新跟踪指数估值快照（当日 PE + 5y/10y 均值）；按 tracking_index_code upsert。"""
+    """刷新跟踪指数估值快照（当日 PE + 5y/10y 均值）；按 tracking_index_code upsert。
+
+    仅在传入日期不早于库内已有快照日期时更新，避免旧数据回退。
+    """
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -606,6 +574,7 @@ def upsert_index_valuation(
                 pe_ttm_avg_5y = excluded.pe_ttm_avg_5y,
                 pe_ttm_avg_10y = excluded.pe_ttm_avg_10y,
                 updated_at = now()
+            where excluded.trade_date >= index_valuation.trade_date
             """,
             row,
         )

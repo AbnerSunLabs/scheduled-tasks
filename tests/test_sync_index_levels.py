@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from scheduled_tasks.etf.fuyao_index_client import fetch_index_daily_closes
 from scheduled_tasks.etf.eastmoney_hsi_client import (
     drop_unclosed_session,
     fetch_eastmoney_index_closes,
@@ -15,12 +16,11 @@ from scheduled_tasks.etf.eastmoney_hsi_client import (
 )
 from scheduled_tasks.etf.sina_forex_client import parse_usdcnh_kline
 from scheduled_tasks.jobs.sync_index_levels import (
+    ASHARE_INDEX_CODES,
     _without_start_placeholder,
     resolve_session_date,
     sync_all_index_levels,
 )
-
-_SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 def test_resolve_session_date_keeps_the_pinned_day() -> None:
@@ -34,38 +34,6 @@ def test_resolve_session_date_uses_today_when_empty() -> None:
 def test_resolve_session_date_rejects_a_bad_day() -> None:
     with pytest.raises(RuntimeError, match="YYYY-MM-DD"):
         resolve_session_date("11-06")
-
-
-def test_fuyao_parses_daily_close_in_shanghai() -> None:
-    date_ms = int(datetime(2026, 10, 20, tzinfo=_SHANGHAI).timestamp() * 1000)
-
-    def fake_get(url: str, headers: dict[str, str]) -> dict:
-        assert "thscode=399606.SZ" in url
-        assert headers["X-api-key"] == "test-key"
-        return {
-            "code": 0,
-            "data": {"item": [{"date_ms": date_ms, "close_price": 3061.17}]},
-        }
-
-    bars = fetch_index_daily_closes(
-        "399606.sz",
-        start=date(2026, 10, 19),
-        end=date(2026, 10, 20),
-        api_key="test-key",
-        http_get_json=fake_get,
-    )
-    assert bars == [{"trade_date": "2026-10-20", "close": 3061.17}]
-
-
-def test_fuyao_rejects_non_zero_code() -> None:
-    with pytest.raises(RuntimeError, match="failed"):
-        fetch_index_daily_closes(
-            "399606.SZ",
-            start=date(2026, 10, 1),
-            end=date(2026, 10, 20),
-            api_key="test-key",
-            http_get_json=lambda _url, _headers: {"code": 2001, "message": "bad key"},
-        )
 
 
 def test_sina_kline_uses_the_close_after_low_and_high() -> None:
@@ -155,7 +123,12 @@ def test_sync_writes_close_only_and_keeps_valuation_null(monkeypatch: pytest.Mon
 
     def fake_csi(index_code: str, *, start: date, end: date) -> list[dict]:
         assert end >= start
-        return [{"trade_date": "2026-10-19", "close": 6800.66 if index_code == "000905.SH" else 11630.21}]
+        return [
+            {
+                "trade_date": "2026-10-20",
+                "close": 6800.66 if index_code == "000905.SH" else 11630.21,
+            }
+        ]
 
     def fake_usdcnh(*, start: date, end: date) -> list[dict]:
         assert end >= start
@@ -218,3 +191,80 @@ def test_sync_writes_close_only_and_keeps_valuation_null(monkeypatch: pytest.Mon
     outside_csindex = {"USDCNH.OTH", "HSI.HI", "HSHCI.HI", "SPX.OTH", "399006.SZ", "399606.SZ"}
     assert sum(row["index_code"] not in outside_csindex for row in written) == 14
     assert all(row["pe_ttm"] is None and row["valuation_source"] is None for row in written)
+
+
+def test_sync_marks_stale_ashare_index_failed_but_allows_overseas_lag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_csi(index_code: str, *, start: date, end: date) -> list[dict]:
+        del start, end
+        # 000905.SH 停在前一天，其余 A 股中证指数有当天收盘
+        td = "2026-10-19" if index_code == "000905.SH" else "2026-10-20"
+        return [{"trade_date": td, "close": 6800.0}]
+
+    def fake_usdcnh(*, start: date, end: date) -> list[dict]:
+        del start, end
+        return [{"trade_date": "2026-10-19", "close": 6.6676}]
+
+    def fake_eastmoney(index_code: str, *, start: date, end: date) -> list[dict]:
+        del start, end
+        # 美股 SPX / 港股滞后一天属正常，A 股创业板指/创业板R 有当天收盘
+        td = date(2026, 10, 20) if index_code in {"399006.SZ", "399606.SZ"} else date(2026, 10, 19)
+        return [{"trade_date": td, "close": 23000.0}]
+
+    monkeypatch.setattr("scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_bars", fake_csi)
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_usdcnh_daily_closes",
+        fake_usdcnh,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_eastmoney_index_closes",
+        fake_eastmoney,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.ensure_index_row",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.upsert_index_daily_metrics",
+        lambda _conn, rows: len(rows),
+    )
+
+    class Conn:
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    summary = sync_all_index_levels(
+        Conn(),
+        today=date(2026, 10, 20),
+        lookback_days=10,
+        require_session_date=True,
+    )
+    assert summary.status == "partial"
+    assert summary.failure_codes == ["000905.SH"]
+    assert "SPX.OTH" in summary.success_codes
+    assert "HSI.HI" in summary.success_codes
+    assert "USDCNH.OTH" in summary.success_codes
+    assert summary.latest_trade_dates["000905.SH"] == "2026-10-19"
+
+
+def test_db_index_dispatch_alarm_checks_all_ashare_indices() -> None:
+    migrations_dir = (
+        Path(__file__).resolve().parents[1] / "src/scheduled_tasks/models/migrations"
+    )
+    for filename in (
+        "20261108_dispatch_remaining_jobs_from_db.sql",
+        "20261214_harden_db_dispatch_alarms.sql",
+    ):
+        sql = (migrations_dir / filename).read_text(encoding="utf-8")
+        match = re.search(
+            r"dispatch_index_level_sync\(\).*?expected_codes\s+constant\s+text\[\]\s*:=\s*array\[([^\]]+)\]",
+            sql,
+            re.S,
+        )
+        assert match is not None, f"missing expected_codes in {filename}"
+        sql_codes = tuple(re.findall(r"'([^']+)'", match.group(1)))
+        assert sql_codes == ASHARE_INDEX_CODES, f"{filename} drifted from ASHARE_INDEX_CODES"

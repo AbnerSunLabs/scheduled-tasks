@@ -39,6 +39,7 @@ def test_primary_holiday_cn_open() -> None:
         is_trading_day="true",
         source="holiday-cn",
         error="",
+        prev_trading_day="2026-07-21",
     )
 
 
@@ -86,6 +87,7 @@ def test_fail_open_when_all_sources_fail() -> None:
     assert result.should_run is True
     assert result.is_trading_day == "unknown"
     assert result.source == "none"
+    assert result.prev_trading_day == "2026-07-21"
     assert "primary down" in result.error
     assert "backup down" in result.error
 
@@ -135,6 +137,7 @@ def test_write_github_output_lowercase_should_run(tmp_path: Path, monkeypatch) -
             is_trading_day="true",
             source="holiday-cn",
             error="",
+            prev_trading_day="2026-07-21",
         )
     )
     write_github_output(
@@ -144,6 +147,7 @@ def test_write_github_output_lowercase_should_run(tmp_path: Path, monkeypatch) -
             is_trading_day="false",
             source="holiday-cn",
             error="",
+            prev_trading_day="2026-09-30",
         )
     )
     text = out.read_text(encoding="utf-8")
@@ -151,3 +155,44 @@ def test_write_github_output_lowercase_should_run(tmp_path: Path, monkeypatch) -
     assert "should_run=false\n" in text
     assert "should_run=True" not in text
     assert "should_run=False" not in text
+    assert "prev_trading_day=2026-07-21\n" in text
+    assert "prev_trading_day=2026-09-30\n" in text
+
+
+def test_prev_trading_day_skips_weekend_and_long_holiday() -> None:
+    # 周一 2026-07-20 → 上周五 2026-07-17
+    with patch(
+        "scheduled_tasks.market.ashare_trading_day.fetch_holiday_cn_off_days",
+        return_value=set(),
+    ):
+        mon = check_ashare_trading_day(date(2026, 7, 20))
+    assert mon.should_run is True
+    assert mon.prev_trading_day == "2026-07-17"
+
+    # 国庆 10-01..10-07 休市，10-08（周四）→ 上一交易日 09-30（周三）
+    oct_off = {date(2026, 10, d) for d in range(1, 8)}
+    with patch(
+        "scheduled_tasks.market.ashare_trading_day.fetch_holiday_cn_off_days",
+        return_value=oct_off,
+    ):
+        after_holiday = check_ashare_trading_day(date(2026, 10, 8))
+    assert after_holiday.should_run is True
+    assert after_holiday.prev_trading_day == "2026-09-30"
+
+
+def test_prev_trading_day_crosses_year_boundary() -> None:
+    def fake_off_days(year: int) -> set[date]:
+        if year == 2026:
+            return {date(2026, 1, 1), date(2026, 1, 2)}
+        if year == 2025:
+            return set()
+        raise AssertionError(f"unexpected year: {year}")
+
+    with patch(
+        "scheduled_tasks.market.ashare_trading_day.fetch_holiday_cn_off_days",
+        side_effect=fake_off_days,
+    ):
+        # 2026-01-05 周一（1-1、1-2 放假，1-3、1-4 周末）→ 2025-12-31 周三
+        result = check_ashare_trading_day(date(2026, 1, 5))
+    assert result.should_run is True
+    assert result.prev_trading_day == "2025-12-31"

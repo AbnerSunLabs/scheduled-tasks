@@ -27,8 +27,6 @@ select to_regclass('public.etf_pool'), to_regclass('public.etf_pool_snapshots');
 select count(*) from etf_pool;
 ```
 
-GitHub Actions：workflow `应用驾驶舱 Migration`，勾选 `apply_rename_migration` 后手动触发。
-
 6. **共享表 RLS + 下线账本 12 表**（新库与已有库均需；`schema.sql` 不含 RLS；20260710 仍会建账本表）：
 
 ```bash
@@ -141,7 +139,7 @@ order by etf_code;
 ```
 
 ```sql
-select etf_code, trade_date, close, close_qfq, close_hfq, volume, price_source
+select etf_code, trade_date, close, close_qfq, volume, price_source
 from etf_daily
 where etf_code = '510300'
 order by trade_date desc

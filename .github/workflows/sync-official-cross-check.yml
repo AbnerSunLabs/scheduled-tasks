@@ -70,14 +70,6 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -e .
 
-      - name: Determine args
-        id: args
-        run: |
-          echo "mode=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
-          echo "from_pool=${{ inputs.from_pool }}" >> "$GITHUB_OUTPUT"
-          echo "etf_code=${{ inputs.etf_code }}" >> "$GITHUB_OUTPUT"
-          echo "lookback_bars=${{ inputs.lookback_bars }}" >> "$GITHUB_OUTPUT"
-
       - name: Check A-share trading day
         id: gate
         uses: ./.github/actions/check-ashare-trading-day
@@ -89,10 +81,10 @@ jobs:
         if: steps.gate.outputs.should_run == 'true'
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          SYNC_MODE: ${{ steps.args.outputs.mode }}
-          FROM_POOL: ${{ steps.args.outputs.from_pool }}
-          ETF_CODE: ${{ steps.args.outputs.etf_code }}
-          LOOKBACK_BARS: ${{ steps.args.outputs.lookback_bars }}
+          SYNC_MODE: ${{ inputs.mode }}
+          FROM_POOL: ${{ inputs.from_pool }}
+          ETF_CODE: ${{ inputs.etf_code }}
+          LOOKBACK_BARS: ${{ inputs.lookback_bars }}
           SESSION_DATE: ${{ inputs.session_date }}
         run: |
           set -euo pipefail
@@ -141,70 +133,70 @@ jobs:
           CALENDAR_SOURCE: ${{ needs.official-cross-check.outputs.calendar_source }}
         run: |
           set -euo pipefail
-          if [ -z "${BARK_KEY:-}" ]; then
-            echo "::warning::BARK_KEY not configured; skip Bark notify"
-            exit 0
-          fi
-
-          # 休市静默：法定假不推「已跳过」；仅 unknown 保留告警
-          if [ "${IS_TRADING_DAY:-}" = "false" ]; then
-            echo "休市跳过，Bark 静默 cal_date=${CAL_DATE:-?} source=${CALENDAR_SOURCE:-?}"
-            exit 0
-          fi
-
-          summary_file="artifacts/sync_official_cross_check_summary.json"
-          cal_warn=""
-          if [ "${IS_TRADING_DAY:-}" = "unknown" ]; then
-            cal_warn="【交易日历查询失败，已按交易日继续跑 error=${CALENDAR_ERROR:-?}】 "
-          fi
-          if [ -f "$summary_file" ]; then
-            eval "$(python - <<'PY'
-          import json
-          d = json.load(open("artifacts/sync_official_cross_check_summary.json", encoding="utf-8"))
-          def esc(v):
-              return str(v).replace("'", "'\\''")
-          print(f"status='{esc(d.get('status',''))}'")
-          print(f"etf_checked='{esc(len(d.get('etf_codes_checked') or []))}'")
-          print(f"etf_mismatch='{esc(d.get('etf_mismatch_count',0))}'")
-          print(f"etf_validated='{esc(d.get('etf_validated',0))}'")
-          print(f"skipped_szse='{esc(len(d.get('etf_codes_skipped_szse') or []))}'")
-          print(f"from_pool='{esc(d.get('from_pool', False))}'")
-          PY
-          )"
-            case "$status" in
-              success) title="官网校验通过" ;;
-              partial)
-                if [ "${etf_mismatch:-0}" != "0" ]; then
-                  title="官网校验发现价差"
-                else
-                  title="官网校验部分源失败"
-                fi
-                ;;
-              *) title="官网校验失败" ;;
-            esac
-            body="${cal_warn}job=sync_official_cross_check status=${status} from_pool=${from_pool} checked=${etf_checked} validated=${etf_validated} mismatch=${etf_mismatch} skipped_szse=${skipped_szse}
-          ${RUN_URL}"
-          else
-            case "$JOB_RESULT" in
-              success) title="官网校验通过" ;;
-              cancelled) title="官网校验取消" ;;
-              *) title="官网校验失败" ;;
-            esac
-            body="${cal_warn}job=sync_official_cross_check result=${JOB_RESULT} summary missing
-          ${RUN_URL}"
-          fi
-
-          export BARK_TITLE="$title"
-          export BARK_BODY="$body"
           python - <<'PY'
           import json
           import os
           import urllib.request
+          from pathlib import Path
+
+          bark_key = os.environ.get("BARK_KEY", "")
+          if not bark_key:
+              print("::warning::BARK_KEY not configured; skip Bark notify")
+              raise SystemExit(0)
+
+          is_trading_day = os.environ.get("IS_TRADING_DAY", "")
+          cal_date = os.environ.get("CAL_DATE") or "?"
+          cal_source = os.environ.get("CALENDAR_SOURCE") or "?"
+          cal_error = os.environ.get("CALENDAR_ERROR") or "?"
+
+          # 休市静默：法定假不推「已跳过」；仅 unknown 保留告警
+          if is_trading_day == "false":
+              print(f"休市跳过，Bark 静默 cal_date={cal_date} source={cal_source}")
+              raise SystemExit(0)
+
+          cal_warn = ""
+          if is_trading_day == "unknown":
+              cal_warn = f"【交易日历查询失败，已按交易日继续跑 error={cal_error}】 "
+
+          run_url = os.environ.get("RUN_URL", "")
+          job_result = os.environ.get("JOB_RESULT", "")
+          summary_path = Path("artifacts/sync_official_cross_check_summary.json")
+
+          if summary_path.is_file():
+              d = json.loads(summary_path.read_text(encoding="utf-8"))
+              status = str(d.get("status", ""))
+              etf_checked = len(d.get("etf_codes_checked") or [])
+              etf_mismatch = int(d.get("etf_mismatch_count", 0) or 0)
+              etf_validated = d.get("etf_validated", 0)
+              skipped_szse = len(d.get("etf_codes_skipped_szse") or [])
+              from_pool = d.get("from_pool", False)
+              if status == "success":
+                  title = "官网校验通过"
+              elif status == "partial":
+                  title = "官网校验发现价差" if etf_mismatch != 0 else "官网校验部分源失败"
+              else:
+                  title = "官网校验失败"
+              body = (
+                  f"{cal_warn}job=sync_official_cross_check status={status} "
+                  f"from_pool={from_pool} checked={etf_checked} "
+                  f"validated={etf_validated} mismatch={etf_mismatch} "
+                  f"skipped_szse={skipped_szse}\n"
+                  f"{run_url}"
+              )
+          else:
+              title = {
+                  "success": "官网校验通过",
+                  "cancelled": "官网校验取消",
+              }.get(job_result, "官网校验失败")
+              body = (
+                  f"{cal_warn}job=sync_official_cross_check result={job_result} summary missing\n"
+                  f"{run_url}"
+              )
 
           payload = {
-              "device_key": os.environ["BARK_KEY"],
-              "title": os.environ["BARK_TITLE"],
-              "body": os.environ["BARK_BODY"],
+              "device_key": bark_key,
+              "title": title,
+              "body": body,
               "group": "scheduled-tasks",
           }
           req = urllib.request.Request(

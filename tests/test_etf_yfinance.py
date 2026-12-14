@@ -1,14 +1,15 @@
 """yfinance ETF merge unit tests（不连远端）。"""
 
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import MagicMock
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
 
 from scheduled_tasks.etf.yfinance_client import (
     build_adj_only,
-    build_three_adjustments,
+    build_daily_bars,
     to_yahoo_symbol,
 )
 from scheduled_tasks.jobs.sync_etf_kline_yfinance import (
@@ -17,6 +18,7 @@ from scheduled_tasks.jobs.sync_etf_kline_yfinance import (
     _sync_adj_check_one,
     _sync_full_or_incremental_one,
     parse_codes_arg,
+    resolve_effective_end,
     resolve_pool_codes,
 )
 
@@ -29,8 +31,8 @@ def test_to_yahoo_symbol() -> None:
         to_yahoo_symbol("600000")
 
 
-def test_build_three_adjustments_qfq_hfq() -> None:
-    # 模拟分红：不复权 close 从 10→9，Adj Close 保持连续
+def test_build_daily_bars_raw_and_qfq() -> None:
+    # 模拟分红：不复权 close 从 10→9，Adj Close 保持连续；仅产出不复权 + 前复权
     df = pd.DataFrame(
         [
             {
@@ -53,38 +55,14 @@ def test_build_three_adjustments_qfq_hfq() -> None:
             },
         ]
     )
-    rows = build_three_adjustments(df, "510300")
+    rows = build_daily_bars(df, "510300")
     assert len(rows) == 2
     assert rows[0]["price_source"] == "yfinance"
     assert rows[0]["volume"] == 100.0  # 股→手
-    # 首日 qfq=adj；hfq 锚定首日不复权 close
+    assert rows[0]["open_qfq"] == pytest.approx(9.0)
     assert rows[0]["close_qfq"] == pytest.approx(9.0)
-    assert rows[0]["close_hfq"] == pytest.approx(10.0)
     assert rows[1]["close_qfq"] == pytest.approx(9.0)
-    assert rows[1]["close_hfq"] == pytest.approx(10.0)
-
-
-def test_build_three_adjustments_uses_external_hfq_scale() -> None:
-    """incremental 近窗：必须用全历史 scale，不能用窗口首日。"""
-    # 窗口内无分红，若用窗口首日 scale=1，hfq=adj；正确全历史 scale=10/9
-    df = pd.DataFrame(
-        [
-            {
-                "date": "2024-06-01",
-                "open": 9.0,
-                "high": 9.1,
-                "low": 8.9,
-                "close": 9.0,
-                "adj_close": 9.0,
-                "volume": 1000,
-            }
-        ]
-    )
-    wrong = build_three_adjustments(df, "510300")
-    assert wrong[0]["close_hfq"] == pytest.approx(9.0)
-
-    fixed = build_three_adjustments(df, "510300", hfq_scale=10.0 / 9.0)
-    assert fixed[0]["close_hfq"] == pytest.approx(10.0)
+    assert not any(k.endswith("_hfq") for k in rows[0])
 
 
 def test_build_adj_only_shape() -> None:
@@ -109,10 +87,6 @@ def test_build_adj_only_shape() -> None:
         "high_qfq",
         "low_qfq",
         "close_qfq",
-        "open_hfq",
-        "high_hfq",
-        "low_hfq",
-        "close_hfq",
     }
 
 
@@ -173,10 +147,6 @@ def test_incremental_empty_kline_raises(monkeypatch: pytest.MonkeyPatch) -> None
         lambda *_a, **_k: date(2024, 6, 1),
     )
     monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_etf_kline_yfinance.get_etf_hfq_scale",
-        lambda *_a, **_k: 10.0 / 9.0,
-    )
-    monkeypatch.setattr(
         "scheduled_tasks.jobs.sync_etf_kline_yfinance.fetch_kline_bundle",
         lambda *_a, **_k: pd.DataFrame(),
     )
@@ -193,10 +163,10 @@ def test_incremental_empty_kline_raises(monkeypatch: pytest.MonkeyPatch) -> None
         )
 
 
-def test_adj_check_uses_db_hfq_scale_and_partial_gap(
+def test_adj_check_refreshes_qfq_and_records_partial_gap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """adj_check 必须用库内 scale；缺口日期只记提示，已有行照常刷新。"""
+    """adj_check 仅刷新 qfq；缺口日期只记提示，已有行照常刷新。"""
     d1 = date(2024, 1, 2)
     d2 = date(2024, 1, 3)
     df = pd.DataFrame(
@@ -207,7 +177,7 @@ def test_adj_check_uses_db_hfq_scale_and_partial_gap(
                 "high": 10.5,
                 "low": 9.5,
                 "close": 10.0,
-                "adj_close": 9.0,
+                "adj_close": 8.1,
                 "volume": 1000,
             },
             {
@@ -216,7 +186,7 @@ def test_adj_check_uses_db_hfq_scale_and_partial_gap(
                 "high": 9.2,
                 "low": 8.8,
                 "close": 9.0,
-                "adj_close": 9.0,
+                "adj_close": 8.1,
                 "volume": 2000,
             },
         ]
@@ -232,8 +202,8 @@ def test_adj_check_uses_db_hfq_scale_and_partial_gap(
         lambda *_a, **_k: (d1, 9.0),
     )
     monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_etf_kline_yfinance.get_etf_hfq_scale",
-        lambda *_a, **_k: 10.0 / 9.0,
+        "scheduled_tasks.jobs.sync_etf_kline_yfinance.fetch_anchor_close_qfq",
+        lambda *_a, **_k: 8.1,
     )
     monkeypatch.setattr(
         "scheduled_tasks.jobs.sync_etf_kline_yfinance.fetch_kline_bundle",
@@ -259,7 +229,7 @@ def test_adj_check_uses_db_hfq_scale_and_partial_gap(
     action = _sync_adj_check_one(
         conn,
         "510300",
-        force=True,
+        force=False,
         epsilon=0.001,
         cli_start=None,
         cli_end=date(2024, 1, 3),
@@ -271,74 +241,8 @@ def test_adj_check_uses_db_hfq_scale_and_partial_gap(
     assert len(updated) == 1
     assert len(updated[0]) == 1
     assert updated[0][0]["trade_date"] == d1
-    # 库内 scale=10/9 → 首日 hfq 锚定到 10
-    assert updated[0][0]["close_hfq"] == pytest.approx(10.0)
-
-
-def test_adj_check_cli_start_still_uses_db_scale(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """CLI --start 截窗时也不能用窗口首日重算 hfq。"""
-    d_window = date(2024, 6, 1)
-    df = pd.DataFrame(
-        [
-            {
-                "date": d_window,
-                "open": 9.0,
-                "high": 9.1,
-                "low": 8.9,
-                "close": 9.0,
-                "adj_close": 9.0,
-                "volume": 1000,
-            }
-        ]
-    )
-    updated: list[list[dict]] = []
-
-    monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_etf_kline_yfinance.count_etf_rows",
-        lambda *_a, **_k: 10,
-    )
-    monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_etf_kline_yfinance.get_etf_anchor_qfq",
-        lambda *_a, **_k: (date(2024, 1, 2), 9.0),
-    )
-    monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_etf_kline_yfinance.get_etf_hfq_scale",
-        lambda *_a, **_k: 10.0 / 9.0,
-    )
-    monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_etf_kline_yfinance.fetch_kline_bundle",
-        lambda *_a, **_k: df,
-    )
-    monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_etf_kline_yfinance.existing_trade_dates",
-        lambda *_a, **_k: {d_window},
-    )
-
-    def _capture_update(_conn: object, rows: object) -> int:
-        updated.append(list(rows))  # type: ignore[arg-type]
-        return len(updated[-1])
-
-    monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_etf_kline_yfinance.update_etf_adj_columns",
-        _capture_update,
-    )
-
-    summary = SyncSummary(mode="adj_check")
-    action = _sync_adj_check_one(
-        MagicMock(),
-        "510300",
-        force=True,
-        epsilon=0.001,
-        cli_start=d_window,
-        cli_end=d_window,
-        summary=summary,
-    )
-    assert action == "refreshed"
-    assert updated[0][0]["close_hfq"] == pytest.approx(10.0)
-    # 若误用窗口首日 scale=1，hfq 会变成 9.0
-    assert updated[0][0]["close_hfq"] != pytest.approx(9.0)
+    assert updated[0][0]["close_qfq"] == pytest.approx(8.1)
+    assert not any(k.endswith("_hfq") for k in updated[0][0])
 
 
 def test_upsert_etf_daily_bars_skips_official_locked_sources() -> None:
@@ -362,10 +266,6 @@ def test_upsert_etf_daily_bars_skips_official_locked_sources() -> None:
                 "high_qfq": None,
                 "low_qfq": None,
                 "close_qfq": None,
-                "open_hfq": None,
-                "high_hfq": None,
-                "low_hfq": None,
-                "close_hfq": None,
                 "price_source": "yfinance",
             }
         ],
@@ -374,10 +274,11 @@ def test_upsert_etf_daily_bars_skips_official_locked_sources() -> None:
     sql = cur.executemany.call_args.args[0]
     assert "on conflict (etf_code, trade_date) do update" in sql
     assert "not in ('sse', 'szse')" in sql
+    assert "hfq" not in sql
 
 
 def test_update_etf_adj_columns_allows_official_locked_sources() -> None:
-    """官网锁定只护 OHLC；adj_check 仍可刷 *_qfq/*_hfq。"""
+    """官网锁定只护 OHLC；adj_check 仍可刷 *_qfq。"""
     from scheduled_tasks.db import update_etf_adj_columns
 
     conn = MagicMock()
@@ -393,10 +294,6 @@ def test_update_etf_adj_columns_allows_official_locked_sources() -> None:
                 "high_qfq": 1.0,
                 "low_qfq": 1.0,
                 "close_qfq": 1.0,
-                "open_hfq": 1.0,
-                "high_hfq": 1.0,
-                "low_hfq": 1.0,
-                "close_hfq": 1.0,
             }
         ],
     )
@@ -405,4 +302,223 @@ def test_update_etf_adj_columns_allows_official_locked_sources() -> None:
     assert "not in ('sse', 'szse')" not in sql
     assert "price_source" not in sql
     assert "open_qfq" in sql
-    assert "close_hfq" in sql
+    assert "close_qfq" in sql
+    assert "hfq" not in sql
+
+
+def test_resolve_effective_end_blocks_intraday_before_close() -> None:
+    sh = ZoneInfo("Asia/Shanghai")
+    morning = datetime(2026, 12, 15, 9, 40, tzinfo=sh)
+    afternoon = datetime(2026, 12, 15, 16, 0, tzinfo=sh)
+
+    assert resolve_effective_end(date(2026, 12, 15), now=morning) == date(2026, 12, 14)
+    assert resolve_effective_end(None, now=morning) == date(2026, 12, 14)
+    assert resolve_effective_end(date(2026, 12, 11), now=morning) == date(2026, 12, 11)
+    assert resolve_effective_end(date(2026, 12, 15), now=afternoon) == date(2026, 12, 15)
+
+
+def test_incremental_with_prev_day_end_never_writes_today_bar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """早盘传 --end=上一交易日（即使任务拖到下午才跑）也绝不写入今日 bar。"""
+    df = pd.DataFrame(
+        [
+            {
+                "date": date(2026, 12, 14),
+                "open": 4.0,
+                "high": 4.1,
+                "low": 3.9,
+                "close": 4.05,
+                "adj_close": 4.05,
+                "volume": 10000,
+            },
+            {
+                "date": date(2026, 12, 15),
+                "open": 4.06,
+                "high": 4.08,
+                "low": 4.04,
+                "close": 4.07,
+                "adj_close": 4.07,
+                "volume": 500,
+            },
+        ]
+    )
+    written: list[dict] = []
+
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_etf_kline_yfinance.get_etf_max_trade_date",
+        lambda *_a, **_k: date(2026, 12, 11),
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_etf_kline_yfinance.fetch_kline_bundle",
+        lambda *_a, **_k: df,
+    )
+
+    def _capture(_conn: object, rows: list[dict]) -> int:
+        written.extend(rows)
+        return len(rows)
+
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_etf_kline_yfinance.upsert_etf_daily_bars",
+        _capture,
+    )
+
+    summary = SyncSummary(mode="incremental")
+    n = _sync_full_or_incremental_one(
+        MagicMock(),
+        "510300",
+        mode="incremental",
+        lookback_days=5,
+        cli_start=None,
+        cli_end=date(2026, 12, 14),
+        summary=summary,
+    )
+    assert n == 1
+    assert [r["trade_date"] for r in written] == [date(2026, 12, 14)]
+    assert summary.max_trade_date == "2026-12-14"
+
+
+def test_incremental_require_end_date_fails_when_target_missing_after_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    df = pd.DataFrame(
+        [
+            {
+                "date": date(2026, 12, 11),
+                "open": 4.0,
+                "high": 4.1,
+                "low": 3.9,
+                "close": 4.05,
+                "adj_close": 4.05,
+                "volume": 10000,
+            }
+        ]
+    )
+    conn = MagicMock()
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_etf_kline_yfinance.get_etf_max_trade_date",
+        lambda *_a, **_k: date(2026, 12, 10),
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_etf_kline_yfinance.fetch_kline_bundle",
+        lambda *_a, **_k: df,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_etf_kline_yfinance.upsert_etf_daily_bars",
+        lambda _c, rows: len(rows),
+    )
+    summary = SyncSummary(mode="incremental")
+    with pytest.raises(RuntimeError, match="not published yet"):
+        _sync_full_or_incremental_one(
+            conn,
+            "510300",
+            mode="incremental",
+            lookback_days=5,
+            cli_start=None,
+            cli_end=date(2026, 12, 14),
+            summary=summary,
+            require_end_date=True,
+        )
+    conn.commit.assert_called_once()
+
+
+def test_incremental_backfill_earlier_end_recomputes_window_instead_of_skipping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """库内已有 12-14 时严格回补 11-30，必须按 11-30 重算窗口拉取而非 0 拉取跳过。"""
+    seen_ranges: list[tuple[date, date]] = []
+    df = pd.DataFrame(
+        [
+            {
+                "date": date(2026, 11, 30),
+                "open": 3.9,
+                "high": 4.0,
+                "low": 3.8,
+                "close": 3.95,
+                "adj_close": 3.95,
+                "volume": 10000,
+            }
+        ]
+    )
+
+    def _fake_fetch(_code: str, start: date, end: date) -> pd.DataFrame:
+        seen_ranges.append((start, end))
+        return df
+
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_etf_kline_yfinance.get_etf_max_trade_date",
+        lambda *_a, **_k: date(2026, 12, 14),
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_etf_kline_yfinance.fetch_kline_bundle",
+        _fake_fetch,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_etf_kline_yfinance.upsert_etf_daily_bars",
+        lambda _c, rows: len(rows),
+    )
+    summary = SyncSummary(mode="incremental")
+    n = _sync_full_or_incremental_one(
+        MagicMock(),
+        "510300",
+        mode="incremental",
+        lookback_days=5,
+        cli_start=None,
+        cli_end=date(2026, 11, 30),
+        summary=summary,
+        require_end_date=True,
+    )
+    assert n == 1
+    assert seen_ranges == [(date(2026, 11, 25), date(2026, 11, 30))]
+
+
+def test_incremental_strict_mode_rejects_unclosed_intraday_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """盘中 09:40 严格请求当天收盘时，不能被 15:05 封顶绕过并报成功。"""
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_etf_kline_yfinance.get_etf_max_trade_date",
+        lambda *_a, **_k: date(2026, 12, 14),
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_etf_kline_yfinance.resolve_effective_end",
+        lambda _cli_end: date(2026, 12, 14),
+    )
+    summary = SyncSummary(mode="incremental")
+    with pytest.raises(RuntimeError, match="not closed yet"):
+        _sync_full_or_incremental_one(
+            MagicMock(),
+            "510300",
+            mode="incremental",
+            lookback_days=5,
+            cli_start=None,
+            cli_end=date(2026, 12, 15),
+            summary=summary,
+            require_end_date=True,
+        )
+
+
+def test_morning_alarm_sql_requires_strict_end_date_and_backfill_flag() -> None:
+    """日历降级（require_end_date=false）时的早盘补数不能屏蔽下一档重试。"""
+    import re
+    from pathlib import Path
+
+    migrations_dir = (
+        Path(__file__).resolve().parents[1] / "src/scheduled_tasks/models/migrations"
+    )
+    for filename in (
+        "20261108_dispatch_remaining_jobs_from_db.sql",
+        "20261214_harden_db_dispatch_alarms.sql",
+    ):
+        sql = (migrations_dir / filename).read_text(encoding="utf-8")
+        match = re.search(
+            r"create or replace function private\.dispatch_etf_kline_morning\(\).*?\$\$;",
+            sql,
+            re.S,
+        )
+        assert match is not None, f"missing dispatch_etf_kline_morning in {filename}"
+        body = match.group(0)
+        assert "meta->>'session_date' = to_char(session_day, 'YYYY-MM-DD')" in body
+        assert "meta->>'backfill_prev_day'" in body
+        assert "meta->>'require_end_date'" in body
+        assert "meta->>'codes_source'" in body

@@ -7,6 +7,11 @@ on:
         description: "闹钟写上的上海日期 YYYY-MM-DD。手点运行可以留空。复权巡检不填。"
         required: false
         type: string
+      backfill_prev_day:
+        description: "早盘补前一交易日：截止日取上一个 A 股交易日，避免写入当日盘中价"
+        required: false
+        type: boolean
+        default: false
       mode:
         description: "同步模式"
         required: true
@@ -65,10 +70,6 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -e .
 
-      - name: Determine sync mode
-        id: mode
-        run: echo "mode=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
-
       # 带日期的增量同步才查交易日。手点运行、周日复权巡检放行。
       - name: Check A-share trading day
         id: gate
@@ -81,16 +82,47 @@ jobs:
         if: steps.gate.outputs.should_run == 'true'
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          SYNC_MODE: ${{ steps.mode.outputs.mode }}
+          SYNC_MODE: ${{ inputs.mode }}
           INPUT_CODES: ${{ inputs.codes }}
           INPUT_FORCE: ${{ inputs.force }}
           SESSION_DATE: ${{ inputs.session_date }}
+          BACKFILL_PREV_DAY: ${{ inputs.backfill_prev_day }}
+          PREV_TRADING_DAY: ${{ steps.gate.outputs.prev_trading_day }}
+          IS_TRADING_DAY: ${{ steps.gate.outputs.is_trading_day }}
+          CALENDAR_SOURCE: ${{ steps.gate.outputs.source }}
+          CALENDAR_ERROR: ${{ steps.gate.outputs.error }}
         run: |
           set -euo pipefail
           mkdir -p artifacts
           args=(--mode="$SYNC_MODE")
           if [ -n "${SESSION_DATE:-}" ]; then
+            args+=(--session-date="$SESSION_DATE")
+          fi
+          if [ "${BACKFILL_PREV_DAY:-false}" = "true" ]; then
+            args+=(--backfill-prev-day)
+            if [ -n "${PREV_TRADING_DAY:-}" ]; then
+              args+=(--end="$PREV_TRADING_DAY")
+              if [ "$SYNC_MODE" = "incremental" ] && [ "${IS_TRADING_DAY:-}" = "true" ] && [ "${CALENDAR_SOURCE:-}" = "holiday-cn" ] && [ -z "${CALENDAR_ERROR:-}" ]; then
+                args+=(--require-end-date)
+              fi
+            else
+              fallback_end="$(python - <<'PY'
+          import os
+          from datetime import date
+          from scheduled_tasks.market.ashare_trading_day import prev_weekday, shanghai_today
+
+          raw = (os.environ.get("SESSION_DATE") or "").strip()
+          base = date.fromisoformat(raw) if raw else shanghai_today()
+          print(prev_weekday(base).isoformat())
+          PY
+              )"
+              args+=(--end="$fallback_end")
+            fi
+          elif [ -n "${SESSION_DATE:-}" ]; then
             args+=(--end="$SESSION_DATE")
+            if [ "$SYNC_MODE" = "incremental" ] && [ "${IS_TRADING_DAY:-}" = "true" ]; then
+              args+=(--require-end-date)
+            fi
           fi
           if [ -n "${INPUT_CODES:-}" ]; then
             args+=(--codes="$INPUT_CODES")
@@ -132,69 +164,70 @@ jobs:
           CALENDAR_SOURCE: ${{ needs.sync-etf.outputs.calendar_source }}
         run: |
           set -euo pipefail
-          if [ -z "${BARK_KEY:-}" ]; then
-            echo "::warning::BARK_KEY not configured; skip Bark notify"
-            exit 0
-          fi
-
-          # 休市静默：法定假多档 cron 不再连轰；仅 unknown 保留告警
-          if [ "${IS_TRADING_DAY:-}" = "false" ]; then
-            echo "休市跳过，Bark 静默 cal_date=${CAL_DATE:-?} source=${CALENDAR_SOURCE:-?}"
-            exit 0
-          fi
-
-          summary_file="artifacts/sync_etf_kline_summary.json"
-          cal_warn=""
-          if [ "${IS_TRADING_DAY:-}" = "unknown" ]; then
-            cal_warn="【交易日历查询失败，已按交易日继续跑 error=${CALENDAR_ERROR:-?}】 "
-          fi
-          if [ -f "$summary_file" ]; then
-            eval "$(python - <<'PY'
-          import json
-          d = json.load(open("artifacts/sync_etf_kline_summary.json", encoding="utf-8"))
-          def esc(v):
-              return str(v).replace("'", "'\\''")
-          print(f"mode='{esc(d.get('mode',''))}'")
-          print(f"status='{esc(d.get('status',''))}'")
-          print(f"success_count='{esc(d.get('success_count',0))}'")
-          print(f"failure_count='{esc(d.get('failure_count',0))}'")
-          print(f"pool_size='{esc(d.get('pool_size',0))}'")
-          print(f"max_trade_date='{esc(d.get('max_trade_date') or '-')}'")
-          print(f"refreshed='{esc(','.join(d.get('refreshed_codes') or []) or '-')}'")
-          print(f"skipped='{esc(len(d.get('skipped_codes') or []))}'")
-          print(f"detect_failed='{esc(','.join(d.get('detect_failed_codes') or []) or '-')}'")
-          print(f"needs_full='{esc(','.join(d.get('needs_full_codes') or []) or '-')}'")
-          print(f"adj_gap='{esc(','.join(d.get('adj_gap_codes') or []) or '-')}'")
-          PY
-          )"
-            case "$status" in
-              success) title="ETF日K同步成功" ;;
-              partial) title="ETF日K同步部分成功" ;;
-              *) title="ETF日K同步失败" ;;
-            esac
-            body="${cal_warn}job=sync_etf_kline_yfinance mode=${mode} status=${status} success=${success_count} fail=${failure_count} pool=${pool_size} max_date=${max_trade_date} refreshed=${refreshed} skipped=${skipped} detect_failed=${detect_failed} needs_full=${needs_full} adj_gap=${adj_gap}
-          ${RUN_URL}"
-          else
-            case "$JOB_RESULT" in
-              success) title="ETF日K同步成功" ;;
-              cancelled) title="ETF日K同步取消" ;;
-              *) title="ETF日K同步失败" ;;
-            esac
-            body="${cal_warn}job=sync_etf_kline_yfinance result=${JOB_RESULT} summary missing
-          ${RUN_URL}"
-          fi
-
-          export BARK_TITLE="$title"
-          export BARK_BODY="$body"
           python - <<'PY'
           import json
           import os
           import urllib.request
+          from pathlib import Path
+
+          bark_key = os.environ.get("BARK_KEY", "")
+          if not bark_key:
+              print("::warning::BARK_KEY not configured; skip Bark notify")
+              raise SystemExit(0)
+
+          is_trading_day = os.environ.get("IS_TRADING_DAY", "")
+          cal_date = os.environ.get("CAL_DATE") or "?"
+          cal_source = os.environ.get("CALENDAR_SOURCE") or "?"
+          cal_error = os.environ.get("CALENDAR_ERROR") or "?"
+
+          # 休市静默：法定假多档 cron 不再连轰；仅 unknown 保留告警
+          if is_trading_day == "false":
+              print(f"休市跳过，Bark 静默 cal_date={cal_date} source={cal_source}")
+              raise SystemExit(0)
+
+          cal_warn = ""
+          if is_trading_day == "unknown":
+              cal_warn = f"【交易日历查询失败，已按交易日继续跑 error={cal_error}】 "
+
+          run_url = os.environ.get("RUN_URL", "")
+          job_result = os.environ.get("JOB_RESULT", "")
+          summary_path = Path("artifacts/sync_etf_kline_summary.json")
+
+          if summary_path.is_file():
+              d = json.loads(summary_path.read_text(encoding="utf-8"))
+              status = str(d.get("status", ""))
+              title = {
+                  "success": "ETF日K同步成功",
+                  "partial": "ETF日K同步部分成功",
+              }.get(status, "ETF日K同步失败")
+              refreshed = ",".join(d.get("refreshed_codes") or []) or "-"
+              skipped = len(d.get("skipped_codes") or [])
+              detect_failed = ",".join(d.get("detect_failed_codes") or []) or "-"
+              needs_full = ",".join(d.get("needs_full_codes") or []) or "-"
+              adj_gap = ",".join(d.get("adj_gap_codes") or []) or "-"
+              body = (
+                  f"{cal_warn}job=sync_etf_kline_yfinance "
+                  f"mode={d.get('mode', '')} status={status} "
+                  f"success={d.get('success_count', 0)} fail={d.get('failure_count', 0)} "
+                  f"pool={d.get('pool_size', 0)} max_date={d.get('max_trade_date') or '-'} "
+                  f"refreshed={refreshed} skipped={skipped} "
+                  f"detect_failed={detect_failed} needs_full={needs_full} adj_gap={adj_gap}\n"
+                  f"{run_url}"
+              )
+          else:
+              title = {
+                  "success": "ETF日K同步成功",
+                  "cancelled": "ETF日K同步取消",
+              }.get(job_result, "ETF日K同步失败")
+              body = (
+                  f"{cal_warn}job=sync_etf_kline_yfinance result={job_result} summary missing\n"
+                  f"{run_url}"
+              )
 
           payload = {
-              "device_key": os.environ["BARK_KEY"],
-              "title": os.environ["BARK_TITLE"],
-              "body": os.environ["BARK_BODY"],
+              "device_key": bark_key,
+              "title": title,
+              "body": body,
               "group": "scheduled-tasks",
           }
           req = urllib.request.Request(

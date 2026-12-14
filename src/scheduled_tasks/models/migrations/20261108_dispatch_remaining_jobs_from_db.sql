@@ -49,7 +49,7 @@ $$;
 revoke all on function private.github_workflow_dispatch(text, jsonb) from public;
 grant execute on function private.github_workflow_dispatch(text, jsonb) to postgres;
 
--- 指数收盘沿用已有的三档闹钟，只把发请求收进上面的函数。
+-- 指数收盘沿用已有的三档闹钟；检查全部 16 只 A 股指数当天收盘均已入库再停叫。
 create or replace function private.dispatch_index_level_sync()
 returns void
 language plpgsql
@@ -58,16 +58,34 @@ set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   session_day date;
+  expected_codes constant text[] := array[
+    '000905.SH',
+    '000510.SH',
+    '000922.SH',
+    '399989.SZ',
+    '000991.SH',
+    '000990.SH',
+    '000942.SH',
+    '000815.SH',
+    '399971.SZ',
+    '000993.SH',
+    '399975.SZ',
+    '930955.CSI',
+    '399006.SZ',
+    '399606.SZ',
+    '000300.SH',
+    '000852.SH'
+  ];
 begin
   session_day := (timezone('Asia/Shanghai', clock_timestamp()))::date;
 
-  if exists (
-    select 1
+  if (
+    select count(distinct index_code)
     from public.index_daily_metrics
-    where index_code = '000905.SH'
+    where index_code = any(expected_codes)
       and trade_date = session_day
       and close is not null
-  ) then
+  ) = cardinality(expected_codes) then
     return;
   end if;
 
@@ -99,8 +117,10 @@ begin
     where job_name = 'sync_etf_kline_yfinance'
       and status = 'success'
       and meta->>'mode' = 'incremental'
-      and (started_at at time zone 'Asia/Shanghai')::date = session_day
-      and extract(hour from started_at at time zone 'Asia/Shanghai') < 12
+      and coalesce(meta->>'codes_source', 'pool') = 'pool'
+      and meta->>'session_date' = to_char(session_day, 'YYYY-MM-DD')
+      and coalesce((meta->>'backfill_prev_day')::boolean, false) is true
+      and coalesce((meta->>'require_end_date')::boolean, false) is true
   ) then
     return;
   end if;
@@ -110,13 +130,14 @@ begin
     jsonb_build_object(
       'mode', 'incremental',
       'session_date', to_char(session_day, 'YYYY-MM-DD'),
+      'backfill_prev_day', 'true',
       'force', 'false'
     )
   );
 end;
 $$;
 
--- 收盘后试着写入当日 ETF 日 K。沪深300ETF 当天收盘已在库里就不再叫。
+-- 收盘后试着写入当日 ETF 日 K。etf_pool 全池有效标的当天收盘均已在库里就不再叫。
 create or replace function private.dispatch_etf_kline_evening()
 returns void
 language plpgsql
@@ -130,10 +151,19 @@ begin
 
   if exists (
     select 1
-    from public.etf_daily
-    where etf_code = '510300'
-      and trade_date = session_day
-      and close is not null
+    from public.etf_pool
+    where etf_code not in ('512660', '159992')
+  ) and not exists (
+    select 1
+    from public.etf_pool p
+    where p.etf_code not in ('512660', '159992')
+      and not exists (
+        select 1
+        from public.etf_daily d
+        where d.etf_code = p.etf_code
+          and d.trade_date = session_day
+          and d.close is not null
+      )
   ) then
     return;
   end if;
@@ -167,6 +197,7 @@ begin
     where job_name = 'sync_etf_kline_yfinance'
       and status = 'success'
       and meta->>'mode' = 'adj_check'
+      and coalesce(meta->>'codes_source', 'pool') = 'pool'
       and (started_at at time zone 'Asia/Shanghai')::date = session_day
   ) then
     return;
@@ -229,7 +260,9 @@ begin
     from public.sync_runs
     where job_name = 'sync_official_cross_check'
       and status = 'success'
-      and (started_at at time zone 'Asia/Shanghai')::date = session_day
+      and coalesce((meta->>'from_pool')::boolean, false) is true
+      and meta->>'session_date' = to_char(session_day, 'YYYY-MM-DD')
+      and coalesce((meta->>'require_end_date')::boolean, false) is true
   ) then
     return;
   end if;

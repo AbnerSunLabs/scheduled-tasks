@@ -21,7 +21,7 @@ SUMMARY_PATH = Path("artifacts/sync_fund_nav_summary.json")
 
 @dataclass
 class SyncSummary:
-    status: str = "success"
+    status: str = "running"
     run_id: int | None = None
     success_codes: list[str] = field(default_factory=list)
     failure_codes: list[str] = field(default_factory=list)
@@ -80,6 +80,8 @@ def _set_status(summary: SyncSummary) -> None:
         summary.status = "partial"
     elif summary.failure_codes:
         summary.status = "failed"
+    else:
+        summary.status = "success"
 
 
 def run() -> SyncSummary:
@@ -87,6 +89,7 @@ def run() -> SyncSummary:
     session_day = resolve_session_date(os.environ.get("SESSION_DATE"))
     conn = connect(settings.database_url)
     summary = SyncSummary()
+    run_id: int | None = None
     try:
         run_id = create_sync_run(
             conn,
@@ -103,6 +106,23 @@ def run() -> SyncSummary:
             failures=summary.errors,
             meta=summary.to_dict(),
         )
+    except Exception as exc:  # noqa: BLE001
+        conn.rollback()
+        summary.status = "failed"
+        summary.errors.append({"fund_code": "*", "error": str(exc)})
+        if run_id is not None:
+            summary.run_id = run_id
+            try:
+                finish_sync_run(
+                    conn,
+                    run_id,
+                    success_codes=summary.success_codes,
+                    failures=summary.errors,
+                    meta=summary.to_dict(),
+                )
+            except Exception:  # noqa: BLE001
+                conn.rollback()
+        raise
     finally:
         conn.close()
         SUMMARY_PATH.parent.mkdir(parents=True, exist_ok=True)

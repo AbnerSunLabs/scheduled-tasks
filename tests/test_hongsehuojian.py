@@ -87,20 +87,12 @@ def test_build_etf_daily_rows_merges_adjustments() -> None:
             "close": "0.318",
         }
     ]
-    hfq = [
-        {
-            "tradeDate": "2026-07-17",
-            "open": "1.032",
-            "high": "1.039",
-            "low": "0.989",
-            "close": "0.992",
-        }
-    ]
-    rows = build_etf_daily_rows("512170", raw, qfq, hfq)
+    rows = build_etf_daily_rows("512170", raw, qfq)
     assert len(rows) == 1
     assert rows[0]["etf_code"] == "512170"
     assert rows[0]["close"] == pytest.approx(0.318)
-    assert rows[0]["close_hfq"] == pytest.approx(0.992)
+    assert rows[0]["close_qfq"] == pytest.approx(0.318)
+    assert not any(k.endswith("_hfq") for k in rows[0])
     assert rows[0]["price_source"] == "hongsehuojian"
 
 
@@ -132,10 +124,6 @@ def test_fill_and_validate_etf_inserts_missing_only() -> None:
             "high_qfq": 0.338,
             "low_qfq": 0.324,
             "close_qfq": 0.333,
-            "open_hfq": 1.0,
-            "high_hfq": 1.0,
-            "low_hfq": 1.0,
-            "close_hfq": 1.0,
             "price_source": "hongsehuojian",
         },
         {
@@ -150,10 +138,6 @@ def test_fill_and_validate_etf_inserts_missing_only() -> None:
             "high_qfq": 0.333,
             "low_qfq": 0.317,
             "close_qfq": 0.318,
-            "open_hfq": 1.0,
-            "high_hfq": 1.0,
-            "low_hfq": 1.0,
-            "close_hfq": 1.0,
             "price_source": "hongsehuojian",
         },
     ]
@@ -192,10 +176,6 @@ def test_fill_and_validate_etf_inserts_missing_only() -> None:
                     "high_qfq": 0.333,
                     "low_qfq": 0.317,
                     "close_qfq": 0.318,
-                    "open_hfq": 1.0,
-                    "high_hfq": 1.0,
-                    "low_hfq": 1.0,
-                    "close_hfq": 1.0,
                 }
             },
         )
@@ -274,9 +254,13 @@ def test_fetch_index_industry_weights_maps_levels(monkeypatch: pytest.MonkeyPatc
     assert rows[0]["as_of_date"] == date(2026, 3, 31)
 
 
-def test_valuation_only_skips_industry_weights() -> None:
+def test_valuation_only_skips_industry_weights(
+    tmp_path: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from scheduled_tasks.jobs import sync_hongsehuojian_fill_validate as job
 
+    monkeypatch.setattr(job, "SUMMARY_PATH", tmp_path / "summary.json")
     pe = {
         "tracking_index_code": "399989.SZ",
         "trade_date": date(2026, 7, 17),
@@ -297,7 +281,7 @@ def test_valuation_only_skips_industry_weights() -> None:
             "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.create_sync_run",
             return_value=1,
         ),
-        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.finish_sync_run"),
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.finish_sync_run") as finish_m,
         patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.ensure_index_row"),
         patch(
             "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.fetch_index_pe_snapshot",
@@ -325,9 +309,132 @@ def test_valuation_only_skips_industry_weights() -> None:
     upsert_pe.assert_called_once()
     refresh_metrics.assert_called_once()
     assert refresh_metrics.call_args.kwargs["time_interval"] == VALUATION_INTERVAL_RECENT
+    assert refresh_metrics.call_args.kwargs["include_prices"] is False
+    assert finish_m.call_args.kwargs["success_codes"] == ["399989.SZ"]
     fetch_w.assert_not_called()
     refresh_w.assert_not_called()
     fetch_etf.assert_not_called()
+
+
+def test_fetch_index_pe_snapshot_rejects_empty_items_without_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scheduled_tasks.etf import hongsehuojian_client as client
+
+    monkeypatch.setattr(
+        client,
+        "_fetch_pe_window",
+        lambda *_a, **_k: {"valuation": 13.5, "items": []},
+    )
+    with pytest.raises(RuntimeError, match="missing valid dated PE record"):
+        client.fetch_index_pe_snapshot("000300.SH")
+
+
+def test_fetch_index_pe_snapshot_binds_date_and_pe_to_same_valid_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scheduled_tasks.etf import hongsehuojian_client as client
+
+    def fake_fetch(_sec: str, interval: str, *, base_url: str = "") -> dict:
+        del base_url
+        if interval == client.VALUATION_INTERVAL_5Y:
+            return {
+                "valuation": 13.5,
+                "items": [{"tradeDate": "2026-12-14", "valuationValue": None}],
+            }
+        return {
+            "valuation": 13.5,
+            "items": [{"tradeDate": "2026-12-11", "valuationValue": 13.5}],
+        }
+
+    monkeypatch.setattr(client, "_fetch_pe_window", fake_fetch)
+    snap = client.fetch_index_pe_snapshot("000300.SH")
+    assert snap["trade_date"] == date(2026, 12, 11)
+    assert snap["current_pe_ttm"] == pytest.approx(13.5)
+
+
+def test_refresh_index_valuation_snapshot_rejects_stale_rollback() -> None:
+    from scheduled_tasks.jobs.sync_hongsehuojian_fill_validate import (
+        SyncSummary,
+        refresh_index_valuation_snapshot,
+    )
+
+    conn = MagicMock()
+    summary = SyncSummary(index_code="000300.SH")
+    with (
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.fetch_index_valuation",
+            return_value={"trade_date": date(2026, 7, 20), "current_pe_ttm": 14.0},
+        ),
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.upsert_index_valuation"
+        ) as upsert_m,
+    ):
+        with pytest.raises(RuntimeError, match="stale valuation snapshot"):
+            refresh_index_valuation_snapshot(
+                conn,
+                "000300.SH",
+                {
+                    "tracking_index_code": "000300.SH",
+                    "trade_date": date(2026, 7, 17),
+                    "current_pe_ttm": 13.8,
+                    "pe_ttm_avg_5y": 12.5,
+                    "pe_ttm_avg_10y": 12.8,
+                },
+                epsilon=0.001,
+                summary=summary,
+            )
+    upsert_m.assert_not_called()
+
+
+def test_valuation_only_marks_failed_when_target_end_not_published(
+    tmp_path: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scheduled_tasks.jobs import sync_hongsehuojian_fill_validate as job
+
+    monkeypatch.setattr(job, "SUMMARY_PATH", tmp_path / "summary.json")
+    pe = {
+        "tracking_index_code": "000300.SH",
+        "trade_date": date(2026, 7, 17),
+        "current_pe_ttm": 14.0,
+        "pe_ttm_avg_5y": 12.5,
+        "pe_ttm_avg_10y": 12.8,
+    }
+    with (
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.load_settings",
+            return_value=MagicMock(database_url="postgresql://x"),
+        ),
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.connect") as connect_m,
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.create_sync_run",
+            return_value=1,
+        ),
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.finish_sync_run") as finish_m,
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.ensure_index_row"),
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.fetch_index_pe_snapshot",
+            return_value=pe,
+        ),
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.refresh_index_valuation_snapshot"
+        ),
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.refresh_index_daily_metrics"
+        ),
+    ):
+        connect_m.return_value = MagicMock()
+        out = job.run(
+            mode="valuation-only",
+            etf_code="510300",
+            index_code="000300.SH",
+            end=date(2026, 7, 20),
+        )
+    assert out.status == "failed"
+    assert out.failure_count == 1
+    assert finish_m.call_args.kwargs["success_codes"] == []
+    assert "not published yet" in finish_m.call_args.kwargs["failures"][0]["error"]
 
 
 def test_valuation_time_interval_for_mode() -> None:

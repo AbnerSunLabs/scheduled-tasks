@@ -27,6 +27,10 @@ USER_AGENT = "scheduled-tasks-sse/1.0"
 DEFAULT_LOOKBACK_BARS = 30
 
 
+class SSENetworkError(RuntimeError):
+    """上交所官网请求遇到的瞬时网络或 HTTP 错误。"""
+
+
 def parse_trade_date(value: Any) -> date:
     if isinstance(value, date) and not isinstance(value, datetime):
         return value
@@ -81,9 +85,9 @@ def _http_get_json(url: str, *, timeout: float = 60.0) -> dict[str, Any]:
             with urllib.request.urlopen(req, **kwargs) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"sse http {exc.code} for {url}") from exc
+            raise SSENetworkError(f"sse http {exc.code} for {url}") from exc
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
-            raise RuntimeError(f"sse network error: {exc}") from exc
+            raise SSENetworkError(f"sse network error: {exc}") from exc
 
     return retry_call(_do)
 

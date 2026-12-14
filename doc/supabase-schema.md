@@ -567,7 +567,7 @@ order by etf_code;
 ```
 
 ```sql
-select etf_code, trade_date, close, close_qfq, close_hfq, volume, price_source
+select etf_code, trade_date, close, close_qfq, volume, price_source
 from etf_daily
 where etf_code = '510300'
 order by trade_date desc

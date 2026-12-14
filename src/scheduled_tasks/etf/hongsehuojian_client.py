@@ -17,6 +17,8 @@ from typing import Any, TypeVar
 
 import certifi
 
+from scheduled_tasks.market.ashare_trading_day import shanghai_today
+
 T = TypeVar("T")
 
 DEFAULT_BASE_URL = "https://www.hongsehuojian.com"
@@ -29,10 +31,9 @@ VALUATION_INTERVAL_RECENT = "last_10_years"  # 增量默认窗口
 VALUATION_INTERVAL_5Y = "last_5_years"
 VALUATION_INTERVAL_10Y = "last_10_years"
 
-# kline adjust: 0 不复权 / 1 前复权 / 2 后复权
+# kline adjust: 0 不复权 / 1 前复权
 ADJUST_NONE = "0"
 ADJUST_QFQ = "1"
-ADJUST_HFQ = "2"
 
 DEFAULT_PAGE_COUNT = 2000
 USER_AGENT = "scheduled-tasks-hongsehuojian/1.0"
@@ -204,7 +205,7 @@ def fetch_kline_history(
 
     ``max_bars`` 若给定：只拉一页最近 N 根（增量快路径），不翻页。
     """
-    end_date = end or date.today()
+    end_date = end or shanghai_today()
     if max_bars is not None:
         if max_bars <= 0:
             raise ValueError("max_bars must be positive")
@@ -256,18 +257,15 @@ def build_etf_daily_rows(
     etf_code: str,
     raw_rows: list[dict[str, Any]],
     qfq_rows: list[dict[str, Any]],
-    hfq_rows: list[dict[str, Any]],
     *,
     price_source: str = PRICE_SOURCE,
 ) -> list[dict[str, Any]]:
-    """合并三套 adjust 日 K → etf_daily 行（volume 已为手）。"""
+    """合并不复权与前复权日 K → etf_daily 行（volume 已为手）。"""
     qfq_by = {parse_trade_date(r["tradeDate"]): r for r in qfq_rows}
-    hfq_by = {parse_trade_date(r["tradeDate"]): r for r in hfq_rows}
     out: list[dict[str, Any]] = []
     for raw in raw_rows:
         td = parse_trade_date(raw["tradeDate"])
         qfq = qfq_by.get(td, {})
-        hfq = hfq_by.get(td, {})
         close = _num(raw.get("close"))
         if close is None or close <= 0:
             continue
@@ -284,10 +282,6 @@ def build_etf_daily_rows(
                 "high_qfq": _num(qfq.get("high")),
                 "low_qfq": _num(qfq.get("low")),
                 "close_qfq": _num(qfq.get("close")),
-                "open_hfq": _num(hfq.get("open")),
-                "high_hfq": _num(hfq.get("high")),
-                "low_hfq": _num(hfq.get("low")),
-                "close_hfq": _num(hfq.get("close")),
                 "price_source": price_source,
             }
         )
@@ -301,7 +295,7 @@ def fetch_etf_daily_bundle(
     max_bars: int | None = None,
     base_url: str = DEFAULT_BASE_URL,
 ) -> list[dict[str, Any]]:
-    """拉取 ETF 不复权 + 前/后复权日 K 并合并（三路并行）。"""
+    """拉取 ETF 不复权 + 前复权日 K 并合并（双路并行）。"""
     from concurrent.futures import ThreadPoolExecutor
 
     security = to_security_code(etf_code, kind="etf")
@@ -311,14 +305,12 @@ def fetch_etf_daily_bundle(
             security, adjust=adjust, end=end, max_bars=max_bars, base_url=base_url
         )
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         fut_raw = pool.submit(_one, ADJUST_NONE)
         fut_qfq = pool.submit(_one, ADJUST_QFQ)
-        fut_hfq = pool.submit(_one, ADJUST_HFQ)
         raw = fut_raw.result()
         qfq = fut_qfq.result()
-        hfq = fut_hfq.result()
-    return build_etf_daily_rows(etf_code, raw, qfq, hfq)
+    return build_etf_daily_rows(etf_code, raw, qfq)
 
 
 def fetch_index_daily_prices(
@@ -506,6 +498,24 @@ def fetch_index_daily_metrics_bundle(
     return merge_index_metric_rows([*pe_rows, *pb_rows, *price_rows])
 
 
+def _latest_valid_valuation_point(items: Any) -> tuple[date, float] | None:
+    """从估值日序列中取出日期最新且 valuationValue > 0 的 (trade_date, pe)。"""
+    if not isinstance(items, list):
+        return None
+    latest: tuple[date, float] | None = None
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_date = item.get("tradeDate")
+        value = _num(item.get("valuationValue"))
+        if not raw_date or value is None or value <= 0:
+            continue
+        td = parse_trade_date(raw_date)
+        if latest is None or td > latest[0]:
+            latest = (td, value)
+    return latest
+
+
 def fetch_index_pe_snapshot(
     index_code: str,
     *,
@@ -514,6 +524,7 @@ def fetch_index_pe_snapshot(
     """拉取指数 PE 快照：当日 + 近 5 年均值 + 近 10 年均值。
 
     对应表 ``index_valuation``（不落日估值序列）。5y/10y 两路并行。
+    trade_date 与 current_pe_ttm 强制绑定到同一条有效正数记录，避免日期与 PE 错配。
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -524,24 +535,19 @@ def fetch_index_pe_snapshot(
         pe_5y = fut_5y.result()
         pe_10y = fut_10y.result()
 
-    current = _num(pe_5y.get("valuation"))
-    if current is None or current <= 0:
-        current = _num(pe_10y.get("valuation"))
-    if current is None or current <= 0:
-        raise RuntimeError(f"missing current PE for {index_code}")
-
     items_5y = pe_5y.get("items") or []
     items_10y = pe_10y.get("items") or []
-    trade_date: date | None = None
-    if isinstance(items_5y, list) and items_5y and isinstance(items_5y[0], dict):
-        trade_date = parse_trade_date(items_5y[0]["tradeDate"])
-    elif isinstance(items_10y, list) and items_10y and isinstance(items_10y[0], dict):
-        trade_date = parse_trade_date(items_10y[0]["tradeDate"])
-    if trade_date is None:
-        trade_date = date.today()
+    point_5y = _latest_valid_valuation_point(items_5y)
+    point_10y = _latest_valid_valuation_point(items_10y)
+    candidates = [p for p in (point_5y, point_10y) if p is not None]
+    if not candidates:
+        raise RuntimeError(f"missing valid dated PE record for {index_code}")
+    trade_date, current = max(candidates, key=lambda p: p[0])
 
     avg_5y = _mean_positive_valuations(items_5y if isinstance(items_5y, list) else [])
     avg_10y = _mean_positive_valuations(items_10y if isinstance(items_10y, list) else [])
+    if avg_5y is None and avg_10y is None:
+        raise RuntimeError(f"missing valuation history averages for {index_code}")
     return {
         "tracking_index_code": index_code,
         "trade_date": trade_date,
@@ -628,9 +634,9 @@ def fetch_index_industry_weights(
 
 
 def default_history_end() -> date:
-    return date.today()
+    return shanghai_today()
 
 
 def lookback_start(days: int, *, end: date | None = None) -> date:
-    end_date = end or date.today()
+    end_date = end or shanghai_today()
     return end_date - timedelta(days=max(days, 0))

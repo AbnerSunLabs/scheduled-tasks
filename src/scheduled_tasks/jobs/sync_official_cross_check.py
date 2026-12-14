@@ -8,9 +8,11 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import time
 import traceback
+import urllib.error
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -31,8 +33,25 @@ from scheduled_tasks.etf.csindex_client import (
     fetch_index_daily_bars,
     fetch_index_window,
 )
-from scheduled_tasks.etf.sse_client import fetch_etf_daily_bars
+from scheduled_tasks.etf.sse_client import SSENetworkError, fetch_etf_daily_bars
 from scheduled_tasks.etf.yfinance_client import DEFAULT_HISTORY_START
+from scheduled_tasks.market.ashare_trading_day import shanghai_today
+
+_TRANSIENT_NETWORK_TYPES = (
+    SSENetworkError,
+    urllib.error.URLError,
+    TimeoutError,
+    ConnectionError,
+    http.client.HTTPException,
+)
+
+
+def _is_transient_network_error(exc: BaseException) -> bool:
+    """仅识别明确的网络/HTTP 瞬时异常类型及其 __cause__；其余异常一律返回 False。"""
+    if isinstance(exc, _TRANSIENT_NETWORK_TYPES):
+        return True
+    cause = exc.__cause__
+    return cause is not None and isinstance(cause, _TRANSIENT_NETWORK_TYPES)
 
 JOB_NAME = "sync_official_cross_check"
 SUMMARY_PATH = Path("artifacts/sync_official_cross_check_summary.json")
@@ -66,6 +85,8 @@ class SyncSummary:
     from_pool: bool = False
     etf_codes_checked: list[str] = field(default_factory=list)
     etf_codes_skipped_szse: list[str] = field(default_factory=list)
+    etf_missing_target_codes: list[str] = field(default_factory=list)
+    target_end: str | None = None
     etf_official_fetched: int = 0
     etf_validated: int = 0
     etf_mismatch_count: int = 0
@@ -80,6 +101,8 @@ class SyncSummary:
     valuation_mismatch_count: int = 0
     valuation_applied: int = 0
     source_errors: list[str] = field(default_factory=list)
+    coverage_errors: list[str] = field(default_factory=list)
+    processing_errors: list[str] = field(default_factory=list)
     mismatches: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
 
@@ -93,6 +116,8 @@ class SyncSummary:
             "from_pool": self.from_pool,
             "etf_codes_checked": self.etf_codes_checked,
             "etf_codes_skipped_szse": self.etf_codes_skipped_szse,
+            "etf_missing_target_codes": self.etf_missing_target_codes,
+            "target_end": self.target_end,
             "etf_official_fetched": self.etf_official_fetched,
             "etf_validated": self.etf_validated,
             "etf_mismatch_count": self.etf_mismatch_count,
@@ -107,6 +132,8 @@ class SyncSummary:
             "valuation_mismatch_count": self.valuation_mismatch_count,
             "valuation_applied": self.valuation_applied,
             "source_errors": self.source_errors,
+            "coverage_errors": self.coverage_errors,
+            "processing_errors": self.processing_errors,
             "mismatches": self.mismatches,
             "error": self.error,
         }
@@ -168,7 +195,7 @@ def cross_check_etf(
     apply_official: bool,
     summary: SyncSummary,
 ) -> None:
-    summary.etf_official_fetched = len(official_rows)
+    summary.etf_official_fetched += len(official_rows)
     if not official_rows:
         return
     dates = [r["trade_date"] for r in official_rows]
@@ -179,6 +206,12 @@ def cross_check_etf(
         db_row = db_by_date.get(td)
         if db_row is None:
             summary.etf_missing_in_db += 1
+            if (
+                summary.target_end
+                and td.isoformat() == summary.target_end
+                and etf_code not in summary.etf_missing_target_codes
+            ):
+                summary.etf_missing_target_codes.append(etf_code)
             continue
         summary.etf_validated += 1
         diffs = compare_fields(db_row, remote, ETF_COMPARE_FIELDS, epsilon=epsilon)
@@ -197,7 +230,7 @@ def cross_check_etf(
         if apply_official:
             to_apply.append(remote)
     if apply_official and to_apply:
-        summary.etf_applied = update_etf_daily_ohlc_official(conn, to_apply)
+        summary.etf_applied += update_etf_daily_ohlc_official(conn, to_apply)
 
 
 def cross_check_index(
@@ -212,7 +245,7 @@ def cross_check_index(
 ) -> None:
     """指数侧仅校验估值 PE（日线表已删除，不再比对 close）。"""
     del epsilon
-    summary.index_official_fetched = len(official_rows)
+    summary.index_official_fetched += len(official_rows)
     if not official_rows:
         return
 
@@ -225,13 +258,21 @@ def cross_check_index(
     existing = fetch_index_valuation(conn, index_code)
     if existing is None:
         return
-    summary.valuation_validated = 1
+    existing_td = existing.get("trade_date")
+    if isinstance(existing_td, datetime):
+        existing_td = existing_td.date()
+    elif isinstance(existing_td, str):
+        existing_td = date.fromisoformat(existing_td[:10])
+    # 仅在同交易日下比对与纠偏，避免把另一交易日的 PE 覆盖进不同日期的 5y/10y 均值快照
+    if existing_td != latest_with_pe["trade_date"]:
+        return
+    summary.valuation_validated += 1
     if values_mismatch(
         existing.get("current_pe_ttm"),
         latest_with_pe.get("current_pe_ttm"),
         epsilon=pe_epsilon,
     ):
-        summary.valuation_mismatch_count = 1
+        summary.valuation_mismatch_count += 1
         _append_mismatch(
             summary,
             {
@@ -250,7 +291,7 @@ def cross_check_index(
             },
         )
         if apply_official:
-            summary.valuation_applied = update_index_valuation_pe_official(
+            summary.valuation_applied += update_index_valuation_pe_official(
                 conn,
                 tracking_index_code=index_code,
                 trade_date=latest_with_pe["trade_date"],
@@ -295,15 +336,23 @@ def run(
     end: date | None = None,
 ) -> SyncSummary:
     settings = load_settings()
+    explicit_end = end
     summary = SyncSummary(
         etf_code=etf_code,
         index_code="" if skip_index and from_pool else index_code,
         apply_official=apply_official,
         from_pool=from_pool,
+        target_end=explicit_end.isoformat() if explicit_end is not None else None,
     )
-    end = end or date.today()
+    today_sh = shanghai_today()
+    end = explicit_end or today_sh
     # full：SSE 拉足够深的 begin=-N；中证从 DEFAULT_HISTORY_START 到 end
     etf_bars = FULL_ETF_MAX_BARS if mode == "full" else lookback_bars
+    if mode == "full":
+        sse_fetch_bars = FULL_ETF_MAX_BARS
+    else:
+        extra_days = max((today_sh - end).days, 0) if explicit_end is not None else 0
+        sse_fetch_bars = min(FULL_ETF_MAX_BARS, etf_bars + extra_days)
 
     conn = connect(settings.database_url)
     run_id: int | None = None
@@ -346,6 +395,8 @@ def run(
                     else None
                 ),
                 "end": end.isoformat(),
+                "session_date": explicit_end.isoformat() if explicit_end is not None else None,
+                "require_end_date": explicit_end is not None,
                 "skipped_szse": summary.etf_codes_skipped_szse,
             },
         )
@@ -353,21 +404,72 @@ def run(
         failed_codes: set[str] = set()
         for idx, code in enumerate(etf_codes):
             try:
-                etf_rows = fetch_etf_daily_bars(code, max_bars=etf_bars)
-                if not etf_rows:
-                    raise RuntimeError("sse returned empty kline")
-                cross_check_etf(
-                    conn,
-                    code,
-                    etf_rows,
-                    epsilon=epsilon,
-                    apply_official=apply_official,
-                    summary=summary,
-                )
-            except Exception as exc:  # noqa: BLE001
-                summary.source_errors.append(f"sse:{code}:{exc}")
+                raw_rows = fetch_etf_daily_bars(code, max_bars=sse_fetch_bars)
+            except Exception as exc:  # noqa: BLE001 — 仅明确网络/HTTP 异常可归入 source_errors
+                if _is_transient_network_error(exc):
+                    summary.source_errors.append(f"sse:{code}:{exc}")
+                else:
+                    summary.processing_errors.append(f"sse_invalid:{code}:{exc}")
                 summary.failure_count += 1
                 failed_codes.add(code)
+            else:
+                if not raw_rows:
+                    summary.coverage_errors.append(f"sse:{code}:sse returned empty kline")
+                    summary.failure_count += 1
+                    failed_codes.add(code)
+                else:
+                    etf_rows = raw_rows
+                    if explicit_end is not None:
+                        etf_rows = [r for r in etf_rows if r["trade_date"] <= explicit_end]
+                        if mode != "full" and len(etf_rows) > etf_bars:
+                            etf_rows = etf_rows[-etf_bars:]
+                    if not etf_rows:
+                        target_label = (
+                            explicit_end.isoformat()
+                            if explicit_end is not None
+                            else end.isoformat()
+                        )
+                        summary.coverage_errors.append(
+                            f"sse_missing_target_date:{code}:{target_label}"
+                        )
+                        summary.failure_count += 1
+                        failed_codes.add(code)
+                    else:
+                        try:
+                            validated_before = summary.etf_validated
+                            cross_check_etf(
+                                conn,
+                                code,
+                                etf_rows,
+                                epsilon=epsilon,
+                                apply_official=apply_official,
+                                summary=summary,
+                            )
+                            conn.commit()
+                        except Exception as exc:  # noqa: BLE001 — 数据库/比对异常必须非零退出
+                            conn.rollback()
+                            summary.processing_errors.append(f"db:{code}:{exc}")
+                            summary.failure_count += 1
+                            failed_codes.add(code)
+                        else:
+                            if summary.etf_validated == validated_before:
+                                summary.coverage_errors.append(f"db_no_overlap:{code}")
+                                summary.failure_count += 1
+                                failed_codes.add(code)
+                            elif explicit_end is not None and not any(
+                                r["trade_date"] == explicit_end for r in etf_rows
+                            ):
+                                summary.coverage_errors.append(
+                                    f"sse_missing_target_date:{code}:{explicit_end.isoformat()}"
+                                )
+                                summary.failure_count += 1
+                                failed_codes.add(code)
+                            elif code in summary.etf_missing_target_codes:
+                                summary.coverage_errors.append(
+                                    f"db_missing_target_date:{code}:{explicit_end.isoformat()}"
+                                )
+                                summary.failure_count += 1
+                                failed_codes.add(code)
             if idx + 1 < len(etf_codes):
                 time.sleep(INTER_SYMBOL_DELAY_SEC)
 
@@ -385,23 +487,37 @@ def run(
                         lookback_days=index_lookback_days,
                         end=end,
                     )
-                if not index_rows:
-                    raise RuntimeError("csindex returned empty data")
-                for row in index_rows:
-                    row["index_code"] = index_code
-                cross_check_index(
-                    conn,
-                    index_code,
-                    index_rows,
-                    epsilon=epsilon,
-                    pe_epsilon=pe_epsilon,
-                    apply_official=apply_official,
-                    summary=summary,
-                )
             except Exception as exc:  # noqa: BLE001
-                summary.source_errors.append(f"csindex:{exc}")
+                if _is_transient_network_error(exc):
+                    summary.source_errors.append(f"csindex:{exc}")
+                else:
+                    summary.processing_errors.append(f"csindex_invalid:{exc}")
                 summary.failure_count += 1
                 failed_codes.add(index_code)
+            else:
+                if not index_rows:
+                    summary.coverage_errors.append("csindex:csindex returned empty data")
+                    summary.failure_count += 1
+                    failed_codes.add(index_code)
+                else:
+                    try:
+                        for row in index_rows:
+                            row["index_code"] = index_code
+                        cross_check_index(
+                            conn,
+                            index_code,
+                            index_rows,
+                            epsilon=epsilon,
+                            pe_epsilon=pe_epsilon,
+                            apply_official=apply_official,
+                            summary=summary,
+                        )
+                        conn.commit()
+                    except Exception as exc:  # noqa: BLE001
+                        conn.rollback()
+                        summary.processing_errors.append(f"db:{index_code}:{exc}")
+                        summary.failure_count += 1
+                        failed_codes.add(index_code)
 
         mismatch_total = (
             summary.etf_mismatch_count
@@ -413,26 +529,35 @@ def run(
             + summary.index_validated
             + summary.valuation_validated
         )
-        # 空响应 / 结构改版导致 0 条校验，不得记 success
-        if validated_total == 0:
+        all_errors = [
+            *summary.source_errors,
+            *summary.coverage_errors,
+            *summary.processing_errors,
+        ]
+        success_codes = [c for c in tracked_codes if c not in failed_codes]
+        # 0 条校验或全部标的均失败时，不得记 partial/success
+        if validated_total == 0 or not success_codes:
             summary.status = "failed"
             summary.success_count = 0
             summary.failure_count = max(summary.failure_count, 1)
-            if not summary.source_errors:
-                summary.source_errors.append(
-                    "no rows validated (empty official data or no db overlap)"
-                )
-        elif mismatch_total > 0 or summary.source_errors:
+            success_codes = []
+            if not all_errors:
+                msg = "no rows validated (empty official data or no db overlap)"
+                summary.source_errors.append(msg)
+                all_errors.append(msg)
+        elif mismatch_total > 0 or all_errors:
             summary.status = "partial"
-            summary.success_count = 1
+            summary.success_count = len(success_codes)
             summary.failure_count = max(summary.failure_count, 1)
         else:
             summary.status = "success"
-            summary.success_count = 1
+            summary.success_count = len(success_codes)
 
-        failures: list[dict[str, str]] = [
-            {"code": "source", "error": e} for e in summary.source_errors
-        ]
+        failures: list[dict[str, str]] = (
+            [{"code": "source", "error": e} for e in summary.source_errors]
+            + [{"code": "coverage", "error": e} for e in summary.coverage_errors]
+            + [{"code": "processing", "error": e} for e in summary.processing_errors]
+        )
         if mismatch_total > 0 and not failures:
             failures = [
                 {
@@ -451,11 +576,6 @@ def run(
                     "error": "no rows validated",
                 }
             ]
-        # partial 时排除源失败标的，避免 sync_runs.success_codes 虚高
-        if summary.status == "failed":
-            success_codes: list[str] = []
-        else:
-            success_codes = [c for c in tracked_codes if c not in failed_codes]
         finish_sync_run(
             conn,
             run_id,
@@ -465,8 +585,11 @@ def run(
                 "status": summary.status,
                 "apply_official": apply_official,
                 "from_pool": from_pool,
+                "session_date": explicit_end.isoformat() if explicit_end is not None else None,
+                "require_end_date": explicit_end is not None,
                 "etf_codes_checked": summary.etf_codes_checked,
                 "etf_codes_skipped_szse": summary.etf_codes_skipped_szse,
+                "etf_missing_target_codes": summary.etf_missing_target_codes,
                 "etf_mismatch_count": summary.etf_mismatch_count,
                 "index_mismatch_count": summary.index_mismatch_count,
                 "valuation_mismatch_count": summary.valuation_mismatch_count,
@@ -475,6 +598,8 @@ def run(
                 "etf_applied": summary.etf_applied,
                 "index_applied": summary.index_applied,
                 "valuation_applied": summary.valuation_applied,
+                "coverage_errors": summary.coverage_errors[:20],
+                "processing_errors": summary.processing_errors[:20],
                 "mismatch_samples": summary.mismatches[:20],
             },
         )
@@ -599,11 +724,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     if summary.status == "failed":
         return 1
-    # 价差才算准确性失败；个别源瞬时断连且已有有效比对 → 不让 GHA 红灯
+    # 价差、确定性覆盖缺失或数据库/解析异常必须返回非零；
+    # 仅个别源瞬时网络断连且已有有效比对时才放行退出 0
     if (
         summary.etf_mismatch_count
         or summary.index_mismatch_count
         or summary.valuation_mismatch_count
+        or summary.coverage_errors
+        or summary.processing_errors
     ):
         return 1
     return 0

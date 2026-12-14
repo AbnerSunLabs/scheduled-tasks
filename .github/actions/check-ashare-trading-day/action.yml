@@ -23,6 +23,9 @@ outputs:
   cal_date:
     description: 判定用的日历日 YYYY-MM-DD
     value: ${{ steps.probe.outputs.cal_date }}
+  prev_trading_day:
+    description: 上一个 A 股交易日 YYYY-MM-DD（失败时退回前一工作日）
+    value: ${{ steps.probe.outputs.prev_trading_day }}
   source:
     description: 数据源标识
     value: ${{ steps.probe.outputs.source }}
@@ -37,13 +40,15 @@ runs:
       id: probe
       shell: bash
       env:
+        ENABLED: ${{ inputs.enabled }}
         CAL_DATE: ${{ inputs.date }}
       run: |
         set -euo pipefail
-        if [ "${{ inputs.enabled }}" != "true" ]; then
+        if [ "${ENABLED}" != "true" ]; then
           echo "should_run=true" >> "$GITHUB_OUTPUT"
           echo "is_trading_day=skipped" >> "$GITHUB_OUTPUT"
           echo "cal_date=" >> "$GITHUB_OUTPUT"
+          echo "prev_trading_day=" >> "$GITHUB_OUTPUT"
           echo "source=skipped" >> "$GITHUB_OUTPUT"
           echo "error=" >> "$GITHUB_OUTPUT"
           echo "trading-day gate skipped (enabled=false)"
@@ -70,6 +75,7 @@ runs:
             echo "should_run=true"
             echo "is_trading_day=unknown"
             echo "cal_date="
+            echo "prev_trading_day="
             echo "source=none"
             echo "error=probe_process_exit_${rc}"
           } >> "$GITHUB_OUTPUT"

@@ -41,6 +41,7 @@ class TradingDayCheck:
     is_trading_day: str  # true | false | unknown
     source: str
     error: str = ""
+    prev_trading_day: str = ""
 
 
 def shanghai_today(*, now: datetime | None = None) -> date:
@@ -99,6 +100,33 @@ def is_trading_day_holiday_cn(cal_date: date, *, off_days: set[date]) -> bool:
     return cal_date not in off_days
 
 
+def prev_weekday(cal_date: date) -> date:
+    """回退到严格早于 cal_date 的最近一个工作日（周一→周五，其余→昨天）。"""
+    cursor = cal_date - timedelta(days=1)
+    while cursor.weekday() >= 5:
+        cursor -= timedelta(days=1)
+    return cursor
+
+
+def find_prev_trading_day_holiday_cn(
+    cal_date: date,
+    *,
+    off_days_by_year: dict[int, set[date]],
+) -> date:
+    """按 holiday-cn 放假表回溯严格早于 cal_date 的最近一个 A 股交易日（支持跨年）。"""
+    cursor = cal_date - timedelta(days=1)
+    for _ in range(31):
+        if cursor.weekday() < 5:
+            year_off = off_days_by_year.get(cursor.year)
+            if year_off is None:
+                year_off = fetch_holiday_cn_off_days(cursor.year)
+                off_days_by_year[cursor.year] = year_off
+            if is_trading_day_holiday_cn(cursor, off_days=year_off):
+                return cursor
+        cursor -= timedelta(days=1)
+    raise ValueError(f"no A-share trading day found within 31 days before {cal_date.isoformat()}")
+
+
 def fetch_tencent_index_trade_dates(start: date, end: date) -> set[date]:
     """拉取上证综指日 K 日期集合（备源）。"""
     url = TENCENT_KLINE_URL.format(start=start.isoformat(), end=end.isoformat())
@@ -136,20 +164,31 @@ def check_ashare_trading_day(
     *,
     now: datetime | None = None,
 ) -> TradingDayCheck:
-    """判定 ``cal_date`` 是否为 A 股交易日。"""
+    """判定 ``cal_date`` 是否为 A 股交易日，同时返回上一个交易日。"""
     target = cal_date or shanghai_today(now=now)
     cal_s = target.isoformat()
+    fallback_prev_s = prev_weekday(target).isoformat()
     errors: list[str] = []
 
     try:
         off_days = fetch_holiday_cn_off_days(target.year)
         opened = is_trading_day_holiday_cn(target, off_days=off_days)
+        off_by_year: dict[int, set[date]] = {target.year: off_days}
+        prev_error = ""
+        try:
+            prev_s = find_prev_trading_day_holiday_cn(
+                target, off_days_by_year=off_by_year
+            ).isoformat()
+        except Exception as exc:  # noqa: BLE001 — 跨年回溯失败时降级到前一工作日
+            prev_s = fallback_prev_s
+            prev_error = f"holiday-cn prev: {exc}"
         return TradingDayCheck(
             cal_date=cal_s,
             should_run=opened,
             is_trading_day="true" if opened else "false",
             source="holiday-cn",
-            error="",
+            error=prev_error,
+            prev_trading_day=prev_s,
         )
     except Exception as exc:  # noqa: BLE001 — 闸门需吞掉并 fail-open
         errors.append(f"holiday-cn: {exc}")
@@ -163,6 +202,7 @@ def check_ashare_trading_day(
                 is_trading_day="true",
                 source="tencent",
                 error="; ".join(errors),
+                prev_trading_day=fallback_prev_s,
             )
         if opened is False:
             return TradingDayCheck(
@@ -171,6 +211,7 @@ def check_ashare_trading_day(
                 is_trading_day="false",
                 source="tencent",
                 error="; ".join(errors),
+                prev_trading_day=fallback_prev_s,
             )
         errors.append("tencent: inconclusive")
     except Exception as exc:  # noqa: BLE001
@@ -182,6 +223,7 @@ def check_ashare_trading_day(
         is_trading_day="unknown",
         source="none",
         error="; ".join(errors)[:500],
+        prev_trading_day=fallback_prev_s,
     )
 
 

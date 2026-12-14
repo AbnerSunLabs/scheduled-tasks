@@ -20,16 +20,23 @@ from scheduled_tasks.db import (
 from scheduled_tasks.etf.csindex_client import fetch_index_daily_bars
 from scheduled_tasks.etf.eastmoney_hsi_client import (
     PRICE_SOURCE as EASTMONEY_PRICE_SOURCE,
+)
+from scheduled_tasks.etf.eastmoney_hsi_client import (
     fetch_eastmoney_index_closes,
 )
 from scheduled_tasks.etf.sina_forex_client import (
     PRICE_SOURCE as SINA_PRICE_SOURCE,
+)
+from scheduled_tasks.etf.sina_forex_client import (
     fetch_usdcnh_daily_closes,
 )
+from scheduled_tasks.market.ashare_trading_day import shanghai_today
 
 JOB_NAME = "sync_index_levels"
 SUMMARY_PATH = Path("artifacts/sync_index_levels_summary.json")
 DEFAULT_LOOKBACK_DAYS = 45
+# A 股交易日收盘后必须覆盖当天日期的后缀；港股/美股/离岸汇率休市日与收盘时区不同，不强求上海当日
+ASHARE_INDEX_SUFFIXES = frozenset({"SH", "SZ", "CSI"})
 
 # 6 位中证样本走官网 perf。
 INDEX_LEVEL_SPECS: tuple[tuple[str, str, str, str], ...] = (
@@ -60,14 +67,29 @@ INDEX_LEVEL_SPECS: tuple[tuple[str, str, str, str], ...] = (
 )
 
 
+ASHARE_INDEX_CODES: tuple[str, ...] = tuple(
+    spec[0] for spec in INDEX_LEVEL_SPECS if spec[0].rsplit(".", 1)[-1] in ASHARE_INDEX_SUFFIXES
+)
+
+
+def is_ashare_index(index_code: str) -> bool:
+    return index_code.rsplit(".", 1)[-1] in ASHARE_INDEX_SUFFIXES
+
+
+def covers_session(rows: list[dict[str, Any]], session_day: date) -> bool:
+    target = session_day.isoformat()
+    return any(str(row.get("trade_date"))[:10] == target for row in rows)
+
+
 @dataclass
 class SyncSummary:
-    status: str = "success"
+    status: str = "running"
     run_id: int | None = None
     success_codes: list[str] = field(default_factory=list)
     failure_codes: list[str] = field(default_factory=list)
     errors: list[dict[str, str]] = field(default_factory=list)
     row_counts: dict[str, int] = field(default_factory=dict)
+    latest_trade_dates: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +100,7 @@ class SyncSummary:
             "failure_codes": self.failure_codes,
             "errors": self.errors,
             "row_counts": self.row_counts,
+            "latest_trade_dates": self.latest_trade_dates,
         }
 
 
@@ -122,7 +145,12 @@ def fetch_closes(
     if source == EASTMONEY_PRICE_SOURCE:
         bars = fetch_eastmoney_index_closes(index_code, start=start, end=end)
         return [
-            _close_row(index_code, str(bar["trade_date"]), float(bar["close"]), EASTMONEY_PRICE_SOURCE)
+            _close_row(
+                index_code,
+                str(bar["trade_date"]),
+                float(bar["close"]),
+                EASTMONEY_PRICE_SOURCE,
+            )
             for bar in bars
         ]
     if source == SINA_PRICE_SOURCE:
@@ -149,17 +177,39 @@ def sync_all_index_levels(
     *,
     today: date | None = None,
     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+    require_session_date: bool = True,
 ) -> SyncSummary:
     summary = SyncSummary()
-    start, end = _window(today or date.today(), lookback_days)
+    session_day = today or shanghai_today()
+    start, end = _window(session_day, lookback_days)
     for index_code, name, category, source in INDEX_LEVEL_SPECS:
         try:
             rows = fetch_closes(index_code, source, start=start, end=end)
             ensure_index_row(conn, code=index_code, name=name, category=category)
             written = upsert_index_daily_metrics(conn, rows)
             conn.commit()
-            summary.success_codes.append(index_code)
             summary.row_counts[index_code] = written
+            if rows:
+                summary.latest_trade_dates[index_code] = max(
+                    str(row["trade_date"])[:10] for row in rows
+                )
+            if (
+                require_session_date
+                and is_ashare_index(index_code)
+                and not covers_session(rows, session_day)
+            ):
+                summary.failure_codes.append(index_code)
+                summary.errors.append(
+                    {
+                        "index_code": index_code,
+                        "error": (
+                            f"close for {session_day.isoformat()} is not published yet "
+                            f"(latest={summary.latest_trade_dates.get(index_code, 'none')})"
+                        ),
+                    }
+                )
+            else:
+                summary.success_codes.append(index_code)
         except Exception as exc:  # noqa: BLE001 — 单只失败只回滚这一只
             conn.rollback()
             summary.failure_codes.append(index_code)
@@ -168,14 +218,16 @@ def sync_all_index_levels(
         summary.status = "partial"
     elif summary.failure_codes:
         summary.status = "failed"
+    else:
+        summary.status = "success"
     return summary
 
 
 def resolve_session_date(raw: str | None, *, today: date | None = None) -> date:
-    """闹钟叫醒时写死的交易日。没带日期就用运行当天。"""
+    """闹钟叫醒时写死的交易日。没带日期就用上海时区当天。"""
     text = (raw or "").strip()
     if not text:
-        return today or date.today()
+        return today or shanghai_today()
     try:
         return date.fromisoformat(text)
     except ValueError as exc:
@@ -184,10 +236,14 @@ def resolve_session_date(raw: str | None, *, today: date | None = None) -> date:
 
 def run(*, lookback_days: int = DEFAULT_LOOKBACK_DAYS) -> SyncSummary:
     settings = load_settings()
-    session_day = resolve_session_date(os.environ.get("SESSION_DATE"))
+    raw_session_date = os.environ.get("SESSION_DATE")
+    session_day = resolve_session_date(raw_session_date)
+    # 闹钟带 SESSION_DATE 时严格要求 A 股指数覆盖当天；手点未填日期时不强求（如休市日手动补跑）
+    require_session_date = bool((raw_session_date or "").strip())
     codes = tuple(spec[0] for spec in INDEX_LEVEL_SPECS)
     conn = connect(settings.database_url)
     summary = SyncSummary()
+    run_id: int | None = None
     try:
         run_id = create_sync_run(
             conn,
@@ -197,12 +253,14 @@ def run(*, lookback_days: int = DEFAULT_LOOKBACK_DAYS) -> SyncSummary:
                 "lookback_days": lookback_days,
                 "index_count": len(codes),
                 "session_date": session_day.isoformat(),
+                "require_session_date": require_session_date,
             },
         )
         summary = sync_all_index_levels(
             conn,
             today=session_day,
             lookback_days=lookback_days,
+            require_session_date=require_session_date,
         )
         summary.run_id = run_id
         finish_sync_run(
@@ -212,6 +270,23 @@ def run(*, lookback_days: int = DEFAULT_LOOKBACK_DAYS) -> SyncSummary:
             failures=summary.errors,
             meta=summary.to_dict(),
         )
+    except Exception as exc:  # noqa: BLE001
+        conn.rollback()
+        summary.status = "failed"
+        summary.errors.append({"index_code": "*", "error": str(exc)})
+        if run_id is not None:
+            summary.run_id = run_id
+            try:
+                finish_sync_run(
+                    conn,
+                    run_id,
+                    success_codes=summary.success_codes,
+                    failures=summary.errors,
+                    meta=summary.to_dict(),
+                )
+            except Exception:  # noqa: BLE001
+                conn.rollback()
+        raise
     finally:
         conn.close()
         SUMMARY_PATH.parent.mkdir(parents=True, exist_ok=True)

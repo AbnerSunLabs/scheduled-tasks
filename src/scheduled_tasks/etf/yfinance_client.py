@@ -1,7 +1,6 @@
 """ETF 日 K 拉取（Yahoo Finance / yfinance）。
 
-Yahoo 可稳定返回 A 股 ETF 全历史。Close 为不复权，Adj Close 为前复权；
-后复权由首日因子推导。
+Yahoo 可稳定返回 A 股 ETF 全历史。Close 为不复权，Adj Close 为前复权。
 """
 
 from __future__ import annotations
@@ -15,10 +14,6 @@ import pandas as pd
 import yfinance as yf
 
 T = TypeVar("T")
-
-ADJUST_NONE = "raw"
-ADJUST_QFQ = "qfq"
-ADJUST_HFQ = "hfq"
 
 DEFAULT_HISTORY_START = date(2004, 1, 1)
 VOLUME_SHARE_TO_LOT = 100
@@ -143,34 +138,13 @@ def _to_float(value: Any) -> float | None:
         return None
 
 
-def build_three_adjustments(
+def build_daily_bars(
     df: pd.DataFrame,
     etf_code: str,
-    *,
-    hfq_scale: float | None = None,
 ) -> list[dict[str, Any]]:
-    """
-    从不复权 OHLC + Adj Close 生成三种价。
-    qfq = Adj Close（及按因子缩放的 OHLC）；
-    hfq = Adj Close * scale，使首日 hfq = 首日不复权价。
-
-    hfq_scale：全历史首日 close/adj_close。incremental 必须传入库内锚定，
-    否则会用当前窗口首日重算，导致后复权漂移。
-    """
+    """从不复权 OHLC + Adj Close 生成不复权与前复权（qfq）日 K。"""
     if df.empty:
         return []
-
-    if hfq_scale is None:
-        first = df.iloc[0]
-        c0 = _to_float(first["close"])
-        a0 = _to_float(first["adj_close"])
-        if c0 is None or a0 is None or a0 == 0:
-            raise RuntimeError(f"{etf_code}: invalid first-day close/adj_close for hfq")
-        scale_hfq = c0 / a0
-    else:
-        if hfq_scale == 0:
-            raise RuntimeError(f"{etf_code}: hfq_scale is zero")
-        scale_hfq = hfq_scale
 
     rows: list[dict[str, Any]] = []
     for _, row in df.iterrows():
@@ -195,11 +169,6 @@ def build_three_adjustments(
         low_qfq = low * factor
         close_qfq = adj
 
-        open_hfq = open_qfq * scale_hfq
-        high_hfq = high_qfq * scale_hfq
-        low_hfq = low_qfq * scale_hfq
-        close_hfq = close_qfq * scale_hfq
-
         volume_shares = _to_float(row.get("volume"))
         volume_lots = (
             volume_shares / VOLUME_SHARE_TO_LOT if volume_shares is not None else None
@@ -218,10 +187,6 @@ def build_three_adjustments(
                 "high_qfq": high_qfq,
                 "low_qfq": low_qfq,
                 "close_qfq": close_qfq,
-                "open_hfq": open_hfq,
-                "high_hfq": high_hfq,
-                "low_hfq": low_hfq,
-                "close_hfq": close_hfq,
                 "price_source": "yfinance",
             }
         )
@@ -231,11 +196,9 @@ def build_three_adjustments(
 def build_adj_only(
     df: pd.DataFrame,
     etf_code: str,
-    *,
-    hfq_scale: float | None = None,
 ) -> list[dict[str, Any]]:
-    """仅复权列（adj_check）；逻辑同 build_three_adjustments。"""
-    full = build_three_adjustments(df, etf_code, hfq_scale=hfq_scale)
+    """仅前复权列（adj_check）；逻辑同 build_daily_bars。"""
+    full = build_daily_bars(df, etf_code)
     return [
         {
             "etf_code": r["etf_code"],
@@ -244,10 +207,6 @@ def build_adj_only(
             "high_qfq": r["high_qfq"],
             "low_qfq": r["low_qfq"],
             "close_qfq": r["close_qfq"],
-            "open_hfq": r["open_hfq"],
-            "high_hfq": r["high_hfq"],
-            "low_hfq": r["low_hfq"],
-            "close_hfq": r["close_hfq"],
         }
         for r in full
     ]

@@ -15,10 +15,10 @@ GitHub Actions 定时任务：将 **Yahoo Finance（yfinance）** ETF 日 K、�
 ### ETF 日 K
 
 - 从 `etf_pool` 读取当前池（排除黑名单后断言 20 只）。
-- 写入 `etf_daily`：不复权 OHLCV + 前/后复权 OHLC + `price_source='yfinance'`；已官网纠偏（`sse`/`szse`）的行不覆盖。
+- 写入 `etf_daily`：不复权 OHLCV + 前复权 OHLC + `price_source='yfinance'`；已官网纠偏（`sse`/`szse`）的行不覆盖。
 - 写入 `sync_runs`（`job_name=sync_etf_kline_yfinance`）。
 - 模式：`full` / `incremental` / `adj_check`。
-- 闹钟：工作日北京 09:40 / 10:40 补前一交易日收盘；16:00 试写当日日 K，没拿到时 19:15 / 20:15 再试（和指数估值同一组时点），沪深300ETF 当天收盘已在库里就不再叫。这几档都带日期，休市跳过。周日 10:00 / 11:00 做复权巡检，当天已经成功跑过就不再叫。
+- 闹钟：工作日北京 09:40 / 10:40 补前一交易日收盘；16:00 试写当日日 K，没拿到时 19:15 / 20:15 再试（和指数估值同一组时点），`etf_pool` 全池有效标的当天收盘均已在库里就不再叫。这几档都带日期，休市跳过。周日 10:00 / 11:00 做复权巡检，当天全池已经成功跑过就不再叫。
 
 ### 指数估值（红色火箭）
 
@@ -42,7 +42,7 @@ GitHub Actions 定时任务：将 **Yahoo Finance（yfinance）** ETF 日 K、�
 - 新浪离岸日线 `fx_susdcnh`：美元兑人民币 `USDCNH.OTH`，收盘按 1 美元计。`indices.code` 用已有的 `OTH` 后缀。
 - 只写 `index_daily_metrics.close` 与 `price_source`（`csindex` / `eastmoney` / `sina`）；PE/PB 传空，不覆盖红色火箭已有估值。
 - 入口：`python -m scheduled_tasks.jobs.sync_index_levels`。
-- 闹钟在数据库里：工作日北京时间 19:30、20:30、21:30 叫醒 `Sync index levels`，并写上当天日期。这一天的中证500收盘已经在库里就不再叫。手点运行可以不填日期。
+- 闹钟在数据库里：工作日北京时间 19:30、20:30、21:30 叫醒 `Sync index levels`，并写上当天日期。这一天的全部 16 只 A 股指数收盘均已经在库里就不再叫。手点运行可以不填日期。
 
 ### 指数前十大持仓
 
@@ -111,9 +111,7 @@ psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260721_add_index
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260721_drop_fx_rates.sql
 ```
 
-GitHub Actions：`应用驾驶舱 Migration` 勾选 `apply_drop_fx_rates_migration`。
-
-5. **ETF 池表更名** / **指数估值表更名**：见既有 workflow 勾选项与下方历史步骤。
+5. **ETF 池表更名** / **指数估值表更名**：见下方历史步骤。
 
 ```bash
 psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260715_rename_etf_pool_snapshots_to_etf_pool.sql

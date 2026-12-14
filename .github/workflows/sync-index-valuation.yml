@@ -66,13 +66,6 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -e .
 
-      - name: Determine sync mode
-        id: mode
-        run: |
-          echo "mode=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
-          echo "etf_code=${{ inputs.etf_code }}" >> "$GITHUB_OUTPUT"
-          echo "index_code=${{ inputs.index_code }}" >> "$GITHUB_OUTPUT"
-
       - name: Check A-share trading day
         id: gate
         uses: ./.github/actions/check-ashare-trading-day
@@ -84,9 +77,9 @@ jobs:
         if: steps.gate.outputs.should_run == 'true'
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          SYNC_MODE: ${{ steps.mode.outputs.mode }}
-          ETF_CODE: ${{ steps.mode.outputs.etf_code }}
-          INDEX_CODE: ${{ steps.mode.outputs.index_code }}
+          SYNC_MODE: ${{ inputs.mode }}
+          ETF_CODE: ${{ inputs.etf_code }}
+          INDEX_CODE: ${{ inputs.index_code }}
           SESSION_DATE: ${{ inputs.session_date }}
         run: |
           set -euo pipefail
@@ -129,63 +122,65 @@ jobs:
           CALENDAR_SOURCE: ${{ needs.sync-index-valuation.outputs.calendar_source }}
         run: |
           set -euo pipefail
-          if [ -z "${BARK_KEY:-}" ]; then
-            echo "::warning::BARK_KEY not configured; skip Bark notify"
-            exit 0
-          fi
-
-          # 休市静默：法定假不推「已跳过」；仅 unknown 保留告警
-          if [ "${IS_TRADING_DAY:-}" = "false" ]; then
-            echo "休市跳过，Bark 静默 cal_date=${CAL_DATE:-?} source=${CALENDAR_SOURCE:-?}"
-            exit 0
-          fi
-
-          summary_file="artifacts/sync_hongsehuojian_fill_validate_summary.json"
-          cal_warn=""
-          if [ "${IS_TRADING_DAY:-}" = "unknown" ]; then
-            cal_warn="【交易日历查询失败，已按交易日继续跑 error=${CALENDAR_ERROR:-?}】 "
-          fi
-          if [ -f "$summary_file" ]; then
-            eval "$(python - <<'PY'
-          import json
-          d = json.load(open("artifacts/sync_hongsehuojian_fill_validate_summary.json", encoding="utf-8"))
-          def esc(v):
-              return str(v).replace("'", "'\\''")
-          print(f"status='{esc(d.get('status',''))}'")
-          print(f"index_code='{esc(d.get('index_code',''))}'")
-          print(f"valuation_trade_date='{esc(d.get('valuation_trade_date') or '-')}'")
-          print(f"valuation_current_pe_ttm='{esc(d.get('valuation_current_pe_ttm') or '-')}'")
-          print(f"index_metric_rows='{esc(d.get('index_metric_rows',0))}'")
-          PY
-          )"
-            case "$status" in
-              success) title="指数估值同步成功" ;;
-              partial) title="指数估值同步部分成功" ;;
-              *) title="指数估值同步失败" ;;
-            esac
-            body="${cal_warn}job=sync_hongsehuojian_fill_validate index=${index_code} status=${status} trade_date=${valuation_trade_date} pe=${valuation_current_pe_ttm} metric_rows=${index_metric_rows}
-          ${RUN_URL}"
-          else
-            case "$JOB_RESULT" in
-              success) title="指数估值同步成功" ;;
-              cancelled) title="指数估值同步取消" ;;
-              *) title="指数估值同步失败" ;;
-            esac
-            body="${cal_warn}job=sync_hongsehuojian_fill_validate result=${JOB_RESULT} summary missing
-          ${RUN_URL}"
-          fi
-
-          export BARK_TITLE="$title"
-          export BARK_BODY="$body"
           python - <<'PY'
           import json
           import os
           import urllib.request
+          from pathlib import Path
+
+          bark_key = os.environ.get("BARK_KEY", "")
+          if not bark_key:
+              print("::warning::BARK_KEY not configured; skip Bark notify")
+              raise SystemExit(0)
+
+          is_trading_day = os.environ.get("IS_TRADING_DAY", "")
+          cal_date = os.environ.get("CAL_DATE") or "?"
+          cal_source = os.environ.get("CALENDAR_SOURCE") or "?"
+          cal_error = os.environ.get("CALENDAR_ERROR") or "?"
+
+          # 休市静默：法定假不推「已跳过」；仅 unknown 保留告警
+          if is_trading_day == "false":
+              print(f"休市跳过，Bark 静默 cal_date={cal_date} source={cal_source}")
+              raise SystemExit(0)
+
+          cal_warn = ""
+          if is_trading_day == "unknown":
+              cal_warn = f"【交易日历查询失败，已按交易日继续跑 error={cal_error}】 "
+
+          run_url = os.environ.get("RUN_URL", "")
+          job_result = os.environ.get("JOB_RESULT", "")
+          summary_path = Path("artifacts/sync_hongsehuojian_fill_validate_summary.json")
+
+          if summary_path.is_file():
+              d = json.loads(summary_path.read_text(encoding="utf-8"))
+              status = str(d.get("status", ""))
+              title = {
+                  "success": "指数估值同步成功",
+                  "partial": "指数估值同步部分成功",
+              }.get(status, "指数估值同步失败")
+              body = (
+                  f"{cal_warn}job=sync_hongsehuojian_fill_validate "
+                  f"index={d.get('index_code', '')} status={status} "
+                  f"trade_date={d.get('valuation_trade_date') or '-'} "
+                  f"pe={d.get('valuation_current_pe_ttm') or '-'} "
+                  f"metric_rows={d.get('index_metric_rows', 0)}\n"
+                  f"{run_url}"
+              )
+          else:
+              title = {
+                  "success": "指数估值同步成功",
+                  "cancelled": "指数估值同步取消",
+              }.get(job_result, "指数估值同步失败")
+              body = (
+                  f"{cal_warn}job=sync_hongsehuojian_fill_validate "
+                  f"result={job_result} summary missing\n"
+                  f"{run_url}"
+              )
 
           payload = {
-              "device_key": os.environ["BARK_KEY"],
-              "title": os.environ["BARK_TITLE"],
-              "body": os.environ["BARK_BODY"],
+              "device_key": bark_key,
+              "title": title,
+              "body": body,
               "group": "scheduled-tasks",
           }
           req = urllib.request.Request(
