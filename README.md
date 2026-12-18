@@ -2,7 +2,7 @@
 
 GitHub Actions 定时任务：将 **Yahoo Finance（yfinance）** ETF 日 K、以及 **红色火箭** 指数估值同步到 Supabase PostgreSQL；并维护共享行情表的 **RLS**（`cockpit_apply_*` 函数仍由历史 migration 提供）。
 
-> 说明：ETF **价格**主源为 yfinance；补缺 / 估值 / 行业权重由红色火箭写入。汇率同步与 `fx_rates` 表已下线。驾驶舱用户账本 12 表已下线。不再使用 BaoStock / AKShare；`etf_daily` 不维护成交额；**无交易日历表**。定时闹钟在数据库里，到点叫醒对应的 GitHub 任务并写上上海日期；带日期的任务才用公开 HTTP 判断这一天是否为交易日（休市跳过；查询失败则照跑并 Bark 警告），见 [doc/ashare-trading-day-gate.md](./doc/ashare-trading-day-gate.md)。
+> 说明：ETF **价格**主源为 yfinance；补缺 / 估值 / 行业权重由红色火箭写入。汇率同步与 `fx_rates` 表已下线。驾驶舱用户账本 12 表已下线。不再使用 BaoStock / AKShare；`etf_daily` 不维护成交额；**无交易日历表**。定时闹钟在数据库里，到点叫醒对应的 GitHub 任务并写上上海日期；带日期的任务才用公开 HTTP 判断这一天是否为交易日（休市跳过；查询失败则继续运行并记录日志），见 [doc/ashare-trading-day-gate.md](./doc/ashare-trading-day-gate.md)。
 
 本仓库独立于 `stock-view` / `stock-charts`。旧指数日线表 `index_daily_prices` 已删除；`index_daily_metrics` 存收盘/PE/PB（Phase 1 主跑沪深 300）。红色火箭 job `sync_hongsehuojian_fill_validate` 可刷新 `index_valuation` 与 `index_daily_metrics` PE/PB。表结构见 [doc/supabase-schema.md](./doc/supabase-schema.md)。
 
@@ -73,7 +73,7 @@ GitHub Actions 定时任务：将 **Yahoo Finance（yfinance）** ETF 日 K、�
 - 下线账本 12 表：`20260820_drop_cockpit_ledger.sql`（跑完 20260710 后必须再跑，避免空表被重建）
 - 下线汇率：`20260721_drop_fx_rates.sql`
 
-带通知步骤的工作流（ETF 日 K、指数估值、官网双源校验）成功/失败均通过 **Bark** 推送（`BARK_KEY`）；由数据库闹钟直接叫醒的工作流（指数收盘、基金净值、指数前十大持仓）没有通知步骤，结果看 `sync_runs`。无邮箱通知 step。
+带通知步骤的工作流（ETF 日 K、指数估值、官网双源校验）仅在主任务失败时通过 **Bark** 推送（`BARK_KEY`）；由数据库闹钟直接叫醒的工作流（指数收盘、基金净值、指数前十大持仓）没有通知步骤，结果看 `sync_runs`。无邮箱通知 step。
 
 > 说明：`sync_runs.index_codes` 为历史命名遗留，语义为「本 run 涉及的标的代码」。
 

@@ -111,7 +111,7 @@ jobs:
 
   notify-bark:
     needs: official-cross-check
-    if: always()
+    if: failure()
     runs-on: ubuntu-latest
     steps:
       - name: Download summary artifact
@@ -128,9 +128,7 @@ jobs:
           JOB_RESULT: ${{ needs.official-cross-check.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           IS_TRADING_DAY: ${{ needs.official-cross-check.outputs.is_trading_day }}
-          CAL_DATE: ${{ needs.official-cross-check.outputs.cal_date }}
           CALENDAR_ERROR: ${{ needs.official-cross-check.outputs.calendar_error }}
-          CALENDAR_SOURCE: ${{ needs.official-cross-check.outputs.calendar_source }}
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -145,14 +143,7 @@ jobs:
               raise SystemExit(0)
 
           is_trading_day = os.environ.get("IS_TRADING_DAY", "")
-          cal_date = os.environ.get("CAL_DATE") or "?"
-          cal_source = os.environ.get("CALENDAR_SOURCE") or "?"
           cal_error = os.environ.get("CALENDAR_ERROR") or "?"
-
-          # 休市静默：法定假不推「已跳过」；仅 unknown 保留告警
-          if is_trading_day == "false":
-              print(f"休市跳过，Bark 静默 cal_date={cal_date} source={cal_source}")
-              raise SystemExit(0)
 
           cal_warn = ""
           if is_trading_day == "unknown":
@@ -170,9 +161,7 @@ jobs:
               etf_validated = d.get("etf_validated", 0)
               skipped_szse = len(d.get("etf_codes_skipped_szse") or [])
               from_pool = d.get("from_pool", False)
-              if status == "success":
-                  title = "官网校验通过"
-              elif status == "partial":
+              if status == "partial":
                   title = "官网校验发现价差" if etf_mismatch != 0 else "官网校验部分源失败"
               else:
                   title = "官网校验失败"
@@ -184,10 +173,7 @@ jobs:
                   f"{run_url}"
               )
           else:
-              title = {
-                  "success": "官网校验通过",
-                  "cancelled": "官网校验取消",
-              }.get(job_result, "官网校验失败")
+              title = "官网校验失败"
               body = (
                   f"{cal_warn}job=sync_official_cross_check result={job_result} summary missing\n"
                   f"{run_url}"

@@ -100,7 +100,7 @@ jobs:
 
   notify-bark:
     needs: sync-index-valuation
-    if: always()
+    if: failure()
     runs-on: ubuntu-latest
     steps:
       - name: Download summary artifact
@@ -117,9 +117,7 @@ jobs:
           JOB_RESULT: ${{ needs.sync-index-valuation.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           IS_TRADING_DAY: ${{ needs.sync-index-valuation.outputs.is_trading_day }}
-          CAL_DATE: ${{ needs.sync-index-valuation.outputs.cal_date }}
           CALENDAR_ERROR: ${{ needs.sync-index-valuation.outputs.calendar_error }}
-          CALENDAR_SOURCE: ${{ needs.sync-index-valuation.outputs.calendar_source }}
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -134,14 +132,7 @@ jobs:
               raise SystemExit(0)
 
           is_trading_day = os.environ.get("IS_TRADING_DAY", "")
-          cal_date = os.environ.get("CAL_DATE") or "?"
-          cal_source = os.environ.get("CALENDAR_SOURCE") or "?"
           cal_error = os.environ.get("CALENDAR_ERROR") or "?"
-
-          # 休市静默：法定假不推「已跳过」；仅 unknown 保留告警
-          if is_trading_day == "false":
-              print(f"休市跳过，Bark 静默 cal_date={cal_date} source={cal_source}")
-              raise SystemExit(0)
 
           cal_warn = ""
           if is_trading_day == "unknown":
@@ -154,10 +145,7 @@ jobs:
           if summary_path.is_file():
               d = json.loads(summary_path.read_text(encoding="utf-8"))
               status = str(d.get("status", ""))
-              title = {
-                  "success": "指数估值同步成功",
-                  "partial": "指数估值同步部分成功",
-              }.get(status, "指数估值同步失败")
+              title = "指数估值同步部分成功" if status == "partial" else "指数估值同步失败"
               body = (
                   f"{cal_warn}job=sync_hongsehuojian_fill_validate "
                   f"index={d.get('index_code', '')} status={status} "
@@ -167,10 +155,7 @@ jobs:
                   f"{run_url}"
               )
           else:
-              title = {
-                  "success": "指数估值同步成功",
-                  "cancelled": "指数估值同步取消",
-              }.get(job_result, "指数估值同步失败")
+              title = "指数估值同步失败"
               body = (
                   f"{cal_warn}job=sync_hongsehuojian_fill_validate "
                   f"result={job_result} summary missing\n"

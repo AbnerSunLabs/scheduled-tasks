@@ -109,7 +109,7 @@ Required Secrets:
 1. Open GitHub Actions in the `scheduled-tasks` repository.
 2. Run `同步 ETF 日 K 到 Supabase` manually with `mode=full`（首跑）。
 3. Optionally pass `codes` for a small smoke test.
-4. Confirm the workflow log reports success and Bark notification arrives.
+4. 确认工作流记录为成功，且 Bark 通知步骤被跳过。
 5. Do not copy secret values from logs or local env files into issues or chat.
 6. 指数估值：手动跑 `同步指数估值到 Supabase`（默认沪深 300 / valuation-only）。
 7. 红色火箭（可选）：本地跑 `python -m scheduled_tasks.jobs.sync_hongsehuojian_fill_validate`。

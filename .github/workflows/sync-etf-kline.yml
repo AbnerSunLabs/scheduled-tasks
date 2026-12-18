@@ -142,7 +142,7 @@ jobs:
 
   notify-bark:
     needs: sync-etf
-    if: always()
+    if: failure()
     runs-on: ubuntu-latest
     steps:
       - name: Download summary artifact
@@ -159,9 +159,7 @@ jobs:
           JOB_RESULT: ${{ needs.sync-etf.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           IS_TRADING_DAY: ${{ needs.sync-etf.outputs.is_trading_day }}
-          CAL_DATE: ${{ needs.sync-etf.outputs.cal_date }}
           CALENDAR_ERROR: ${{ needs.sync-etf.outputs.calendar_error }}
-          CALENDAR_SOURCE: ${{ needs.sync-etf.outputs.calendar_source }}
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -176,14 +174,7 @@ jobs:
               raise SystemExit(0)
 
           is_trading_day = os.environ.get("IS_TRADING_DAY", "")
-          cal_date = os.environ.get("CAL_DATE") or "?"
-          cal_source = os.environ.get("CALENDAR_SOURCE") or "?"
           cal_error = os.environ.get("CALENDAR_ERROR") or "?"
-
-          # 休市静默：法定假多档 cron 不再连轰；仅 unknown 保留告警
-          if is_trading_day == "false":
-              print(f"休市跳过，Bark 静默 cal_date={cal_date} source={cal_source}")
-              raise SystemExit(0)
 
           cal_warn = ""
           if is_trading_day == "unknown":
@@ -196,10 +187,7 @@ jobs:
           if summary_path.is_file():
               d = json.loads(summary_path.read_text(encoding="utf-8"))
               status = str(d.get("status", ""))
-              title = {
-                  "success": "ETF日K同步成功",
-                  "partial": "ETF日K同步部分成功",
-              }.get(status, "ETF日K同步失败")
+              title = "ETF日K同步部分成功" if status == "partial" else "ETF日K同步失败"
               refreshed = ",".join(d.get("refreshed_codes") or []) or "-"
               skipped = len(d.get("skipped_codes") or [])
               detect_failed = ",".join(d.get("detect_failed_codes") or []) or "-"
@@ -215,10 +203,7 @@ jobs:
                   f"{run_url}"
               )
           else:
-              title = {
-                  "success": "ETF日K同步成功",
-                  "cancelled": "ETF日K同步取消",
-              }.get(job_result, "ETF日K同步失败")
+              title = "ETF日K同步失败"
               body = (
                   f"{cal_warn}job=sync_etf_kline_yfinance result={job_result} summary missing\n"
                   f"{run_url}"
