@@ -1,0 +1,31 @@
+README.md
+  s_df8f27fedf4713::t_3ac312be659060 5,76
+doc/ashare-trading-day-gate.md
+  s_df8f27fedf4713::t_3ac312be659060 15,17,24
+.github/workflows/sync-etf-kline.yml
+  s_df8f27fedf4713::t_3ac312be659060 145,190,206
+.github/workflows/sync-index-valuation.yml
+  s_df8f27fedf4713::t_3ac312be659060 103,148,158
+doc/official-cross-check.md
+  s_df8f27fedf4713::t_3ac312be659060 55
+.github/workflows/sync-official-cross-check.yml
+  s_df8f27fedf4713::t_3ac312be659060 114,164,176
+doc/supabase-verification.md
+  s_df8f27fedf4713::t_3ac312be659060 112
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "889d044949b063674ff0142c554cbd4ede501a41",
+  "prompts": {},
+  "sessions": {
+    "s_df8f27fedf4713": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28707-6d2d-7a92-adb9-50212ae44e16",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "AbnerSun <sunyujiejohn@sina.com>"
+    }
+  }
+}
