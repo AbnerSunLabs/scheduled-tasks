@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -13,6 +14,9 @@ from scheduled_tasks.real_estate.http_utils import fetch_text, validate_official
 
 NBS_ZXFB_BASE = "https://www.stats.gov.cn/sj/zxfb/"
 NBS_ALLOWED_HOSTS = ("www.stats.gov.cn",)
+EASTMONEY_NBS_API = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+EASTMONEY_ALLOWED_HOSTS = ("datacenter-web.eastmoney.com",)
+EASTMONEY_SOURCE_URL = "https://data.eastmoney.com/cjsj/newhouse.html"
 
 # 国家统计局 70 个大中城市标准名单（用于识别有效数据行）
 NBS_70_CITIES: frozenset[str] = frozenset(
@@ -248,4 +252,55 @@ def fetch_nbs_70city_history(*, max_index_pages: int = 30) -> list[Nbs70CityRow]
             by_key[(row.ym, row.city)] = row
     if not by_key:
         raise RuntimeError("no valid NBS 70-city records fetched")
+    return sorted(by_key.values(), key=lambda r: (r.ym, r.city))
+
+
+def fetch_nbs_70city_archive_eastmoney(*, end_ym: str = "2021-11") -> list[Nbs70CityRow]:
+    """从东方财富宏观数据中心（转引国家统计局 70 城月报）补齐 2011-01 至 end_ym 的历史二手总指数。"""
+    by_key: dict[tuple[str, str], Nbs70CityRow] = {}
+    page = 1
+    max_pages = 30
+    while page <= max_pages:
+        url = (
+            f"{EASTMONEY_NBS_API}"
+            "?reportName=RPT_ECONOMY_HOUSE_PRICE"
+            "&columns=REPORT_DATE,CITY,SECOND_HOUSE_SAME,SECOND_HOUSE_SEQUENTIAL"
+            f"&filter=(REPORT_DATE%3C=%27{end_ym}-01%27)"
+            f"&pageNumber={page}&pageSize=500&sortColumns=REPORT_DATE,CITY&sortTypes=1,1"
+        )
+        raw = fetch_text(url, allowed_hosts=EASTMONEY_ALLOWED_HOSTS, timeout=15)
+        payload = json.loads(raw)
+        result = payload.get("result") or {}
+        batch = result.get("data") or []
+        if not batch:
+            break
+        for item in batch:
+            dt_str = str(item.get("REPORT_DATE") or "")
+            city = _norm_city(str(item.get("CITY") or ""))
+            if len(dt_str) < 7 or city not in NBS_70_CITIES:
+                continue
+            ym = dt_str[:7]
+            if ym > end_ym:
+                continue
+            all_yoy = _to_float(str(item.get("SECOND_HOUSE_SAME") or ""))
+            all_mom = _to_float(str(item.get("SECOND_HOUSE_SEQUENTIAL") or ""))
+            if all_yoy is None and all_mom is None:
+                continue
+            by_key[(ym, city)] = Nbs70CityRow(
+                ym=ym,
+                city=city,
+                all_mom=all_mom,
+                all_yoy=all_yoy,
+                mid_mom=None,
+                mid_yoy=None,
+                base_year=infer_base_year(ym),
+                published_date=None,
+                source_url=EASTMONEY_SOURCE_URL,
+            )
+        total_pages = int(result.get("pages") or 0)
+        if page >= total_pages:
+            break
+        page += 1
+    if not by_key:
+        raise RuntimeError("no historical NBS 70-city archive rows fetched")
     return sorted(by_key.values(), key=lambda r: (r.ym, r.city))
