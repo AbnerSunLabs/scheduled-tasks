@@ -9,9 +9,10 @@ from datetime import date
 from html.parser import HTMLParser
 from urllib.parse import urljoin
 
-from scheduled_tasks.real_estate.http_utils import fetch_text
+from scheduled_tasks.real_estate.http_utils import fetch_text, validate_official_url
 
 NBS_ZXFB_BASE = "https://www.stats.gov.cn/sj/zxfb/"
+NBS_ALLOWED_HOSTS = ("www.stats.gov.cn",)
 
 # 国家统计局 70 个大中城市标准名单（用于识别有效数据行）
 NBS_70_CITIES: frozenset[str] = frozenset(
@@ -80,17 +81,20 @@ class _SimpleTableParser(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag in ("td", "th") and self._cur_cell is not None:
             text = re.sub(r"\s+", "", "".join(self._cur_cell))
-            assert self._cur_row is not None
-            self._cur_row.append(text)
+            if self._cur_row is not None:
+                self._cur_row.append(text)
             self._cur_cell = None
-        elif tag == "tr" and self._depth == 1 and self._cur_row is not None:
-            if any(self._cur_row):
-                assert self._cur_tbl is not None
+        elif tag == "tr" and self._depth == 1:
+            self._cur_cell = None
+            if self._cur_row is not None and any(self._cur_row) and self._cur_tbl is not None:
                 self._cur_tbl.append(self._cur_row)
             self._cur_row = None
         elif tag == "table":
-            if self._depth == 1 and self._cur_tbl:
-                self.tables.append(self._cur_tbl)
+            if self._depth == 1:
+                self._cur_cell = None
+                self._cur_row = None
+                if self._cur_tbl:
+                    self.tables.append(self._cur_tbl)
                 self._cur_tbl = None
             self._depth = max(0, self._depth - 1)
 
@@ -120,11 +124,17 @@ def parse_nbs_70city_html(html: str, source_url: str) -> list[Nbs70CityRow]:
     m_pub = re.search(r"(?:发布时间|时间)\s*[:：]\s*(20\d{2}-\d{2}-\d{2})", plain)
     pub_date: date | None = None
     if m_pub:
-        pub_date = date.fromisoformat(m_pub.group(1))
+        try:
+            pub_date = date.fromisoformat(m_pub.group(1))
+        except ValueError:
+            pub_date = None
     else:
         m_url_dt = re.search(r"/t(\d{4})(\d{2})(\d{2})_", source_url)
         if m_url_dt:
-            pub_date = date(int(m_url_dt.group(1)), int(m_url_dt.group(2)), int(m_url_dt.group(3)))
+            try:
+                pub_date = date(int(m_url_dt.group(1)), int(m_url_dt.group(2)), int(m_url_dt.group(3)))
+            except ValueError:
+                pub_date = None
 
     tp = _SimpleTableParser()
     tp.feed(clean)
@@ -200,10 +210,12 @@ def fetch_nbs_70city_history(*, max_index_pages: int = 30) -> list[Nbs70CityRow]
     for page in range(max_index_pages):
         page_url = NBS_ZXFB_BASE + ("index.html" if page == 0 else f"index_{page}.html")
         try:
-            html = fetch_text(page_url, insecure=True)
+            html = fetch_text(page_url, allowed_hosts=NBS_ALLOWED_HOSTS)
         except Exception:
+            if page == 0:
+                raise
             break
-        if not html or "404" in html[:400]:
+        if not html:
             break
         matches = re.findall(
             r'href="([^"]*t\d{8}_\d+\.html)"[^>]*>([^<]*70个大中城市商品住宅销售价格变动情况[^<]*)<',
@@ -211,21 +223,29 @@ def fetch_nbs_70city_history(*, max_index_pages: int = 30) -> list[Nbs70CityRow]
         )
         for href, _ in matches:
             full = urljoin(page_url, href)
+            try:
+                validate_official_url(full, NBS_ALLOWED_HOSTS)
+            except ValueError:
+                continue
             if full not in seen:
                 seen.add(full)
                 report_urls.append(full)
 
     def _load(url: str) -> list[Nbs70CityRow]:
         try:
-            return parse_nbs_70city_html(fetch_text(url, insecure=True), url)
+            return parse_nbs_70city_html(fetch_text(url, allowed_hosts=NBS_ALLOWED_HOSTS), url)
         except Exception:
             return []
 
+    # 从旧到新写入，确保同月修订稿覆盖旧稿
+    ordered_urls = list(reversed(report_urls))
     with ThreadPoolExecutor(max_workers=6) as ex:
-        nested = list(ex.map(_load, report_urls))
+        nested = list(ex.map(_load, ordered_urls))
 
     by_key: dict[tuple[str, str], Nbs70CityRow] = {}
     for batch in nested:
         for row in batch:
             by_key[(row.ym, row.city)] = row
+    if not by_key:
+        raise RuntimeError("no valid NBS 70-city records fetched")
     return sorted(by_key.values(), key=lambda r: (r.ym, r.city))

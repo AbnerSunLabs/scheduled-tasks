@@ -6,15 +6,19 @@ import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from html.parser import HTMLParser
 
 from scheduled_tasks.real_estate.http_utils import fetch_text
 
 SEARCH_API_URL = "https://www.sxggzyjy.cn/inteligentsearch_new/rest/esinteligentsearch/getFullTextDataNew"
-XA_PORTAL_BASE = "http://sxggzyjy.xa.gov.cn"
+SEARCH_ALLOWED_HOSTS = ("www.sxggzyjy.cn",)
+XA_PORTAL_BASE = "https://sxggzyjy.xa.gov.cn"
+XA_PORTAL_ALLOWED_HOSTS = ("sxggzyjy.xa.gov.cn",)
 CAT_ANNOUNCEMENT = "001001002001"
 CAT_RESULT = "001001002002"
+MAX_SPAN = 50
+MAX_SEARCH_PAGES = 25
 
 
 @dataclass(frozen=True)
@@ -63,19 +67,24 @@ class _SpanTableParser(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag in ("td", "th") and self._cur_cell is not None:
             text = re.sub(r"\s+", " ", "".join(self._cur_cell)).strip()
-            rs = int(re.sub(r"\D", "", str(self._attrs.get("rowspan") or "1")) or "1")
-            cs = int(re.sub(r"\D", "", str(self._attrs.get("colspan") or "1")) or "1")
-            assert self._cur_row is not None
-            self._cur_row.append((text, rs, cs))
+            raw_rs = int(re.sub(r"\D", "", str(self._attrs.get("rowspan") or "1")) or "1")
+            raw_cs = int(re.sub(r"\D", "", str(self._attrs.get("colspan") or "1")) or "1")
+            rs = max(1, min(raw_rs, MAX_SPAN))
+            cs = max(1, min(raw_cs, MAX_SPAN))
+            if self._cur_row is not None:
+                self._cur_row.append((text, rs, cs))
             self._cur_cell = None
-        elif tag == "tr" and self._depth == 1 and self._cur_row is not None:
-            if self._cur_row:
-                assert self._cur_tbl is not None
+        elif tag == "tr" and self._depth == 1:
+            self._cur_cell = None
+            if self._cur_row and self._cur_tbl is not None:
                 self._cur_tbl.append(self._cur_row)
             self._cur_row = None
         elif tag == "table":
-            if self._depth == 1 and self._cur_tbl:
-                self.tables.append(self._cur_tbl)
+            if self._depth == 1:
+                self._cur_cell = None
+                self._cur_row = None
+                if self._cur_tbl:
+                    self.tables.append(self._cur_tbl)
                 self._cur_tbl = None
             self._depth = max(0, self._depth - 1)
 
@@ -105,12 +114,12 @@ def _expand_table(raw_rows: list[list[tuple[str, int, int]]]) -> list[list[str]]
 
 
 def extract_parcel_codes(raw: str) -> list[str]:
-    """标准化并提取宗地地籍编号列表。"""
+    """标准化并提取去重后的宗地地籍编号列表。"""
     norm = re.sub(r"\s+", "", raw).upper().replace("—", "-").replace("－", "-").replace("–", "-")
     codes = re.findall(r"[A-Z]{1,4}\d{1,3}-\d{1,3}-\d{1,4}(?:-\d+)?", norm)
     if not codes and re.match(r"^[A-Z0-9-]{4,}$", norm):
         codes = [norm]
-    return codes
+    return list(dict.fromkeys(codes))
 
 
 def classify_district(code: str, location: str) -> str:
@@ -140,7 +149,7 @@ def classify_district(code: str, location: str) -> str:
 def _query_search_index(category: str, *, start_date: str, end_date: str) -> list[dict]:
     records: list[dict] = []
     pn = 0
-    while True:
+    for _ in range(MAX_SEARCH_PAGES):
         payload = {
             "esdsid": "1",
             "token": "",
@@ -178,8 +187,10 @@ def _query_search_index(category: str, *, start_date: str, end_date: str) -> lis
             "searchRange": [],
             "isBusiness": "1",
         }
+        # 注：www.sxggzyjy.cn 检索网关证书链在部分 OpenSSL/LibreSSL 环境不完整，仅对此固定白名单主机启用 insecure=True
         raw = fetch_text(
             SEARCH_API_URL,
+            allowed_hosts=SEARCH_ALLOWED_HOSTS,
             method="POST",
             headers={"Content-Type": "application/json"},
             body=json.dumps(payload),
@@ -195,15 +206,25 @@ def _query_search_index(category: str, *, start_date: str, end_date: str) -> lis
             break
         records.extend(batch)
         pn += len(batch)
-        if pn >= (result.get("totalcount") or 0) or len(batch) < 50:
+        try:
+            total_count = int(result.get("totalcount") or 0)
+        except (TypeError, ValueError):
+            total_count = 0
+        if pn >= total_count or len(batch) < 50:
             break
 
     seen: set[str] = set()
     uniq: list[dict] = []
     for rec in records:
-        u = rec.get("linkurl") or ""
-        t = re.sub(r"<[^>]+>", "", rec.get("title") or "")
-        if u and u not in seen and "西土出告字" in t and "西安市" in t:
+        u = str(rec.get("linkurl") or "").strip()
+        t = re.sub(r"<[^>]+>", "", str(rec.get("title") or ""))
+        if (
+            u.startswith("/")
+            and not u.startswith("//")
+            and u not in seen
+            and "西土出告字" in t
+            and "西安市" in t
+        ):
             seen.add(u)
             uniq.append(rec)
     return uniq
@@ -238,9 +259,10 @@ def parse_announcement_html(html: str, ann_date: str) -> list[dict]:
             data_start += 1
 
         def _col(*keys: str) -> int:
-            for idx, h in enumerate(headers):
-                if any(k in h.replace(" ", "") for k in keys):
-                    return idx
+            for k in keys:
+                for idx, h in enumerate(headers):
+                    if k in h.replace(" ", ""):
+                        return idx
             return -1
 
         c_code, c_loc, c_area, c_use = (
@@ -259,15 +281,15 @@ def parse_announcement_html(html: str, ann_date: str) -> list[dict]:
             if not codes:
                 continue
             area_txt = row[c_area] if 0 <= c_area < len(row) else ""
-            m_sqm = re.search(r"([\d,.]+)\s*(?:平方米|㎡)", area_txt)
-            m_mu = re.search(r"([\d,.]+)\s*亩", area_txt)
+            m_sqm = re.search(r"(\d[\d,]*(?:\.\d+)?)\s*(?:平方米|㎡)", area_txt)
+            m_mu = re.search(r"(\d[\d,]*(?:\.\d+)?)\s*亩", area_txt)
             sqm = float(m_sqm.group(1).replace(",", "")) if m_sqm else None
             mu = float(m_mu.group(1).replace(",", "")) if m_mu else (round(sqm / 666.667, 3) if sqm else None)
             if sqm is None and mu is not None:
                 sqm = round(mu * 666.667, 2)
 
             gfa_txt = row[c_gfa] if 0 <= c_gfa < len(row) else ""
-            gfa_nums = [float(x.replace(",", "")) for x in re.findall(r"[\d,]+(?:\.\d+)?", gfa_txt) if float(x.replace(",", "")) > 500]
+            gfa_nums = [float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", gfa_txt) if float(x.replace(",", "")) > 500]
             gfa = max(gfa_nums) if gfa_nums else None
             far_txt = row[c_far] if 0 <= c_far < len(row) else ""
             far_nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", far_txt) if 0.5 <= float(x) <= 10.0]
@@ -312,26 +334,35 @@ def parse_result_html(html: str, deal_date: str, source_url: str) -> list[dict]:
         headers = grid[h_idx]
 
         def _col(*keys: str) -> int:
-            for idx, h in enumerate(headers):
-                if any(k in h.replace(" ", "") for k in keys):
-                    return idx
+            for k in keys:
+                for idx, h in enumerate(headers):
+                    if k in h.replace(" ", ""):
+                        return idx
             return -1
 
         c_code, c_buyer, c_price = _col("地籍编号", "宗地编号", "地籍"), _col("竞得人", "受让人"), _col("成交价", "成交金额")
         if c_code < 0 or c_price < 0:
             continue
+        price_header = headers[c_price]
         for row in grid[h_idx + 1 :]:
             if len(row) <= max(c_code, c_price):
                 continue
             codes = extract_parcel_codes(row[c_code])
-            nums = [float(x.replace(",", "")) for x in re.findall(r"[\d,]+(?:\.\d+)?", row[c_price])]
-            if not codes or not nums or nums[0] <= 0:
+            cell_price = row[c_price].strip()
+            nums = [float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", cell_price)]
+            if not codes or not nums or nums[-1] <= 0:
                 continue
+            val = nums[-1]
+            unit_ctx = cell_price + price_header
+            if "亿元" in unit_ctx or "亿" in cell_price:
+                val *= 10000.0
+            elif "万元" not in unit_ctx and "元" in unit_ctx and val >= 1_000_000:
+                val /= 10000.0
             deals.append(
                 {
                     "codes": codes,
                     "buyer": row[c_buyer].strip() if 0 <= c_buyer < len(row) else "",
-                    "price": round(nums[0], 1),
+                    "price": round(val, 1),
                     "date": deal_date,
                     "url": source_url,
                 }
@@ -342,20 +373,29 @@ def parse_result_html(html: str, deal_date: str, source_url: str) -> list[dict]:
 def fetch_xian_land_deals(*, start_date: str = "2020-01-01", end_date: str | None = None) -> list[XianLandDealRow]:
     """抓取西安市公共资源交易中心住宅及商住用地成交明细（公告与结果按宗地编号关联）。"""
     last_date = end_date or date.today().isoformat()
-    ann_idx = _query_search_index(CAT_ANNOUNCEMENT, start_date=start_date, end_date=last_date)
+    # 公告窗口比结果窗口前推 210 天，避免跨期公告地块被漏掉
+    ann_start = (date.fromisoformat(start_date) - timedelta(days=210)).isoformat()
+    ann_idx = _query_search_index(CAT_ANNOUNCEMENT, start_date=ann_start, end_date=last_date)
     res_idx = _query_search_index(CAT_RESULT, start_date=start_date, end_date=last_date)
 
     def _load_ann(rec: dict) -> list[dict]:
         url = XA_PORTAL_BASE + rec["linkurl"]
         try:
-            return parse_announcement_html(fetch_text(url, timeout=12, insecure=True), rec["webdate"][:10])
+            return parse_announcement_html(
+                fetch_text(url, allowed_hosts=XA_PORTAL_ALLOWED_HOSTS, timeout=12),
+                rec["webdate"][:10],
+            )
         except Exception:
             return []
 
     def _load_res(rec: dict) -> list[dict]:
         url = XA_PORTAL_BASE + rec["linkurl"]
         try:
-            return parse_result_html(fetch_text(url, timeout=12, insecure=True), rec["webdate"][:10], url)
+            return parse_result_html(
+                fetch_text(url, allowed_hosts=XA_PORTAL_ALLOWED_HOSTS, timeout=12),
+                rec["webdate"][:10],
+                url,
+            )
         except Exception:
             return []
 
@@ -372,19 +412,28 @@ def fetch_xian_land_deals(*, start_date: str = "2020-01-01", end_date: str | Non
     rows: dict[tuple[date, str], XianLandDealRow] = {}
     for batch in res_nested:
         for d in batch:
+            # 合宗地块必须全部子宗地均匹配到公告，避免部分匹配拉高楼面价
             sub = [ann_map[c] for c in d["codes"] if c in ann_map]
-            if not sub or not any("住宅" in p["use"] or "居住" in p["use"] for p in sub):
+            if len(sub) != len(d["codes"]) or not any("住宅" in p["use"] or "居住" in p["use"] for p in sub):
                 continue
-            total_mu = round(sum(p["mu"] or 0.0 for p in sub), 2)
-            if total_mu <= 0:
+            if any(p["mu"] is None or p["mu"] <= 0 for p in sub):
                 continue
-            total_gfa: float | None = round(sum(p["gfa"] or 0.0 for p in sub), 1) or None
-            # 合理性检查：剔除建面与用地面积比值（隐含容积率）超出 0.8~6.5 的异常解析项
+            total_mu = round(sum(float(p["mu"]) for p in sub), 2)
+            # 仅当全部子宗地建面均有效时才计算合宗建面与楼面价
+            total_gfa: float | None = (
+                round(sum(float(p["gfa"]) for p in sub), 1)
+                if all(p["gfa"] is not None and p["gfa"] > 0 for p in sub)
+                else None
+            )
             sqm = total_mu * 666.667
             if total_gfa is not None and not (0.8 <= total_gfa / sqm <= 6.5):
                 total_gfa = None
-            floor_price = round(d["price"] * 10000 / total_gfa) if total_gfa else None
-            deal_dt = date.fromisoformat(d["date"])
+            raw_fp = round(d["price"] * 10000 / total_gfa) if total_gfa else None
+            floor_price = raw_fp if raw_fp is not None and raw_fp > 0 else None
+            try:
+                deal_dt = date.fromisoformat(d["date"])
+            except ValueError:
+                continue
             parcel_code = "、".join(d["codes"])
             rows[(deal_dt, parcel_code)] = XianLandDealRow(
                 deal_date=deal_dt,
@@ -400,4 +449,6 @@ def fetch_xian_land_deals(*, start_date: str = "2020-01-01", end_date: str | Non
                 buyer=d["buyer"],
                 source_url=d["url"],
             )
+    if res_idx and not rows:
+        raise RuntimeError("land result announcements existed but 0 residential deals parsed")
     return sorted(rows.values(), key=lambda r: (r.deal_date, r.parcel_code), reverse=True)

@@ -10,6 +10,7 @@ from datetime import date
 from scheduled_tasks.real_estate.http_utils import fetch_text
 
 ZJJ_BASE = "https://zjj.xa.gov.cn"
+ZJJ_ALLOWED_HOSTS = ("zjj.xa.gov.cn",)
 ZJJ_LIST_URL_TEMPLATE = "https://zjj.xa.gov.cn/zw/zfxxgkml/zwxx/gsgg/fcscjy/{page}.html"
 
 
@@ -41,20 +42,21 @@ def parse_zjj_monthly_html(html: str, source_url: str) -> XianZjjMonthlyRow | No
 
     # 全部存量房面积（含非住宅）
     m_total = re.search(
-        r"(?:全市)?存量房(?:（二手房）)?网签备案面积\s*([\d.]+)\s*万(?:平方米|㎡)",
+        r"(?:全市)?存量房(?:（二手房）)?网签备案面积\s*(\d+(?:\.\d+)?)\s*万(?:平方米|㎡)",
         text,
     )
     total_area = float(m_total.group(1)) if m_total else None
 
-    # 二手住宅网签套数与面积（绝不把全部存量房面积误当作住宅面积）
+    # 限制在存量房/二手房段落之后匹配，避免误把前文「新建商品住宅」当作二手住宅
+    search_scope = text[m_total.start() :] if m_total else text
     m_res = re.search(
-        r"(?:其中[，,]?)?(?:二手)?住宅网签备案\s*([\d,]+)\s*套[，,、]?\s*(?:面积\s*)?([\d.]+)\s*万(?:平方米|㎡)",
-        text,
+        r"(?:其中[，,]?)?(?:二手)?住宅网签备案\s*(\d[\d,]*)\s*套[，,、]?\s*(?:面积\s*)?(\d+(?:\.\d+)?)\s*万(?:平方米|㎡)",
+        search_scope,
     )
     if not m_res:
         m_res_alt = re.search(
-            r"(?:二手)?住宅网签备案面积\s*([\d.]+)\s*万(?:平方米|㎡)[，,、\s]*(?:共\s*)?([\d,]+)\s*套",
-            text,
+            r"(?:其中[，,]?)?(?:二手)?住宅网签备案面积\s*(\d+(?:\.\d+)?)\s*万(?:平方米|㎡)[，,、\s]*(?:共\s*)?(\d[\d,]*)\s*套",
+            search_scope,
         )
         if not m_res_alt:
             return None
@@ -66,13 +68,20 @@ def parse_zjj_monthly_html(html: str, source_url: str) -> XianZjjMonthlyRow | No
 
     if res_units <= 0 or res_area <= 0:
         return None
+    if total_area is not None and res_area > total_area:
+        return None
     # 合理性校验：住宅套均面积应在 40~250㎡ 之间，防止误匹配非住宅面积
     avg_sqm = res_area * 10000 / res_units
     if not (40 <= avg_sqm <= 250):
         return None
 
     m_pub = re.search(r"(?:发布时间|发布日期|时间)\s*[:：]\s*(20\d{2}-\d{2}-\d{2})", text)
-    pub_date = date.fromisoformat(m_pub.group(1)) if m_pub else None
+    pub_date: date | None = None
+    if m_pub:
+        try:
+            pub_date = date.fromisoformat(m_pub.group(1))
+        except ValueError:
+            pub_date = None
 
     return XianZjjMonthlyRow(
         ym=ym,
@@ -88,7 +97,15 @@ def fetch_xian_zjj_history(*, max_pages: int = 8) -> list[XianZjjMonthlyRow]:
     """遍历西安住建局房产市场交易月报栏目并解析全部二手房网签月报。"""
     urls: dict[str, str] = {}
     for page in range(1, max_pages + 1):
-        html = fetch_text(ZJJ_LIST_URL_TEMPLATE.format(page=page), insecure=True)
+        try:
+            html = fetch_text(
+                ZJJ_LIST_URL_TEMPLATE.format(page=page),
+                allowed_hosts=ZJJ_ALLOWED_HOSTS,
+            )
+        except Exception:
+            if page == 1:
+                raise
+            break
         found = re.findall(
             r'<a[^>]+href="(/zw/zfxxgkml/zwxx/gsgg/fcscjy/\d+\.html)"[^>]*title="([^"]+)"',
             html,
@@ -107,7 +124,7 @@ def fetch_xian_zjj_history(*, max_pages: int = 8) -> list[XianZjjMonthlyRow]:
 
     def _load(url: str) -> XianZjjMonthlyRow | None:
         try:
-            return parse_zjj_monthly_html(fetch_text(url, insecure=True), url)
+            return parse_zjj_monthly_html(fetch_text(url, allowed_hosts=ZJJ_ALLOWED_HOSTS), url)
         except Exception:
             return None
 
@@ -119,4 +136,6 @@ def fetch_xian_zjj_history(*, max_pages: int = 8) -> list[XianZjjMonthlyRow]:
         existing = by_ym.get(row.ym)
         if existing is None or (row.published_date or date.min) >= (existing.published_date or date.min):
             by_ym[row.ym] = row
+    if not by_ym:
+        raise RuntimeError("no valid Xi'an ZJJ monthly records fetched")
     return sorted(by_ym.values(), key=lambda r: r.ym)

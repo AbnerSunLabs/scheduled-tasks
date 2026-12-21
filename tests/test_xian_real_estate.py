@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
+
 from scheduled_tasks.real_estate.community_seed import load_seed_community_deals
+from scheduled_tasks.real_estate.http_utils import validate_official_url
 from scheduled_tasks.real_estate.lpr_client import parse_lpr_records
 from scheduled_tasks.real_estate.nbs_70city import infer_base_year, parse_nbs_70city_html
 from scheduled_tasks.real_estate.xian_land import (
@@ -136,3 +139,22 @@ def test_community_seed_count_and_integrity():
     names = {r.community_name for r in rows}
     assert names == {"中海学仕里", "保利天汇", "保利云谷天汇", "天谷时代", "中国铁建西派樘樾"}
     assert all(r.area_sqm > 0 and r.total_price_wan > 0 and r.unit_price_yuan > 0 for r in rows)
+
+
+def test_validate_official_url_blocks_ssrf_and_userinfo():
+    assert validate_official_url("https://www.stats.gov.cn/a.html", ("www.stats.gov.cn",))
+    with pytest.raises(ValueError):
+        validate_official_url("http://sxggzyjy.xa.gov.cn@evil.example/a", ("sxggzyjy.xa.gov.cn",))
+    with pytest.raises(ValueError):
+        validate_official_url("file:///etc/passwd", ("www.stats.gov.cn",))
+    with pytest.raises(ValueError):
+        validate_official_url("https://169.254.169.254/latest", ("www.stats.gov.cn",))
+
+
+def test_parsers_survive_malformed_html_and_huge_rowspan():
+    malformed = "<table><tr><td>a</tr><td>b</td></table>"
+    assert parse_announcement_html(malformed, "2026-01-01") == []
+    assert parse_result_html(malformed, "2026-01-01", "https://sxggzyjy.xa.gov.cn/x.html") == []
+    huge_span = '<table><tr><td rowspan="999999" colspan="999999">x</td></tr></table>'
+    assert parse_announcement_html(huge_span, "2026-01-01") == []
+

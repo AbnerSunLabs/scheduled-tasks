@@ -138,7 +138,7 @@ begin
       tbl || '_select_authenticated',
       tbl
     );
-    execute format('revoke all on public.%I from anon, authenticated', tbl);
+    execute format('revoke all on public.%I from public, anon, authenticated', tbl);
     execute format('grant select on public.%I to authenticated', tbl);
   end loop;
 end $$;

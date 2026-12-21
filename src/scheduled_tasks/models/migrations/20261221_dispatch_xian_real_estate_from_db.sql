@@ -4,6 +4,8 @@
 -- 判停：当天（按上海日期）已存在成功的 sync_xian_real_estate 运行记录则跳过 11:00 重试档。
 -- 必须在 sync-xian-real-estate.yml 合并到主干之后再在线上库执行。
 
+begin;
+
 create or replace function private.dispatch_xian_real_estate()
 returns void
 language plpgsql
@@ -37,8 +39,6 @@ $$;
 
 revoke all on function private.dispatch_xian_real_estate() from public;
 grant execute on function private.dispatch_xian_real_estate() to postgres;
-
-begin;
 
 do $$
 declare

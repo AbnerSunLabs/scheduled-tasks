@@ -10,6 +10,7 @@ from scheduled_tasks.real_estate.http_utils import fetch_text
 
 LPR_API_URL = "https://www.chinamoney.com.cn/ags/ms/cm-u-bk-currency/LprHis"
 LPR_SOURCE_URL = "https://www.chinamoney.com.cn/chinese/bklpr/"
+LPR_ALLOWED_HOSTS = ("www.chinamoney.com.cn",)
 
 
 @dataclass(frozen=True)
@@ -32,8 +33,8 @@ def parse_lpr_records(payload: dict) -> list[LprMonthlyRow]:
         raw_5y = item.get("5Y")
         if not date_str or raw_1y in (None, "") or raw_5y in (None, ""):
             continue
-        pub_date = date.fromisoformat(date_str[:10])
         try:
+            pub_date = date.fromisoformat(date_str[:10])
             lpr_1y = float(raw_1y)
             lpr_5y = float(raw_5y)
         except (TypeError, ValueError):
@@ -57,12 +58,18 @@ def fetch_lpr_history(*, start_year: int = 2019, end_year: int | None = None) ->
     by_ym: dict[str, LprMonthlyRow] = {}
     for year in range(start_year, last_year + 1):
         url = f"{LPR_API_URL}?lang=CN&strStartDate={year}-01-01&strEndDate={year}-12-31"
-        raw = fetch_text(url, headers={"Referer": LPR_SOURCE_URL}, insecure=True)
+        raw = fetch_text(
+            url,
+            allowed_hosts=LPR_ALLOWED_HOSTS,
+            headers={"Referer": LPR_SOURCE_URL},
+        )
         if not raw.strip():
-            continue
+            raise RuntimeError(f"empty LPR response for year {year}")
         payload = json.loads(raw)
         for row in parse_lpr_records(payload):
             existing = by_ym.get(row.ym)
             if existing is None or row.published_date >= existing.published_date:
                 by_ym[row.ym] = row
+    if not by_ym:
+        raise RuntimeError("no valid LPR records fetched")
     return sorted(by_ym.values(), key=lambda r: r.ym)

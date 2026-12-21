@@ -9,7 +9,8 @@ import argparse
 import logging
 import os
 import sys
-from datetime import date, timedelta
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from scheduled_tasks import db
 from scheduled_tasks.real_estate.community_seed import load_seed_community_deals
@@ -32,10 +33,11 @@ SOURCE_KEYS = ("nbs_70city", "xian_zjj", "lpr", "xian_land")
 
 def run_sync(*, database_url: str, mode: str = "incremental", seed_community: bool = False, session_date: str = "") -> int:
     """执行西安楼市数据同步，返回退出码（0 成功，1 存在失败源）。"""
-    today = date.today()
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    clean_session_date = session_date.strip() or today.isoformat()
     meta = {
         "mode": mode,
-        "session_date": session_date or today.isoformat(),
+        "session_date": clean_session_date,
         "seed_community": seed_community,
         "counts": {},
     }
