@@ -118,7 +118,9 @@ create index if not exists idx_real_estate_community_deals_date
 
 comment on table public.real_estate_community_deals is '重点小区二手房成交记录（个人提供的西安房小团截图导入）';
 
--- 统一行级安全与最小权限：仅 authenticated 可 SELECT，收回 anon 全部权限。
+-- 统一行级安全与最小权限：
+-- 1) 4 张官方公开表：允许 anon 和 authenticated 只读 SELECT（无写入权限）
+-- 2) 小区成交记录表：仅允许 authenticated 只读 SELECT，收回 anon 全部权限
 do $$
 declare
   tbl text;
@@ -127,20 +129,28 @@ begin
     'real_estate_nbs_70city',
     'real_estate_xian_zjj_monthly',
     'real_estate_lpr_monthly',
-    'real_estate_xian_land_deals',
-    'real_estate_community_deals'
+    'real_estate_xian_land_deals'
   ]
   loop
     execute format('alter table public.%I enable row level security', tbl);
     execute format('drop policy if exists %I on public.%I', tbl || '_select_authenticated', tbl);
+    execute format('drop policy if exists %I on public.%I', tbl || '_select_public', tbl);
     execute format(
-      'create policy %I on public.%I for select to authenticated using (true)',
-      tbl || '_select_authenticated',
+      'create policy %I on public.%I for select to anon, authenticated using (true)',
+      tbl || '_select_public',
       tbl
     );
     execute format('revoke all on public.%I from public, anon, authenticated', tbl);
-    execute format('grant select on public.%I to authenticated', tbl);
+    execute format('grant select on public.%I to anon, authenticated', tbl);
   end loop;
+
+  alter table public.real_estate_community_deals enable row level security;
+  drop policy if exists real_estate_community_deals_select_public on public.real_estate_community_deals;
+  drop policy if exists real_estate_community_deals_select_authenticated on public.real_estate_community_deals;
+  create policy real_estate_community_deals_select_authenticated
+    on public.real_estate_community_deals for select to authenticated using (true);
+  revoke all on public.real_estate_community_deals from public, anon, authenticated;
+  grant select on public.real_estate_community_deals to authenticated;
 end $$;
 
 commit;
