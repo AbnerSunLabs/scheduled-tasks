@@ -1,0 +1,56 @@
+name: Sync Xi'an real estate data
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "同步模式：incremental（默认，拉取近期增量）或 full（全量历史回填）"
+        required: false
+        default: "incremental"
+        type: choice
+        options:
+          - incremental
+          - full
+      session_date:
+        description: "触发日期 YYYY-MM-DD（数据库闹钟自动填写，手点运行可留空）"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sync-xian-real-estate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: sync-xian-real-estate
+      cancel-in-progress: false
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Validate required configuration
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::Missing GitHub Secret: DATABASE_URL"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: python -m pip install -e .
+
+      - name: Sync Xi'an real estate datasets
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SYNC_MODE: ${{ inputs.mode || 'incremental' }}
+          SESSION_DATE: ${{ inputs.session_date }}
+        run: python -m scheduled_tasks.jobs.sync_xian_real_estate --mode "$SYNC_MODE"

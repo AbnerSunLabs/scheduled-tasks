@@ -69,9 +69,11 @@ DEPLOYED_ALARMS = {
     ),
     "dispatch-official-cross-check-2030": ("30 12 * * 1-5", "dispatch_official_cross_check"),
     "dispatch-official-cross-check-2130": ("30 13 * * 1-5", "dispatch_official_cross_check"),
-    # 周日：复权巡检
+    # 周日：复权巡检与西安楼市数据同步
     "dispatch-etf-adj-1000": ("0 2 * * 0", "dispatch_etf_adj_check"),
     "dispatch-etf-adj-1100": ("0 3 * * 0", "dispatch_etf_adj_check"),
+    "dispatch-xian-real-estate-1000": ("0 2 * * 0", "dispatch_xian_real_estate"),
+    "dispatch-xian-real-estate-1100": ("0 3 * * 0", "dispatch_xian_real_estate"),
 }
 
 # 这两个任务都写沪深300当天的收盘，后写的覆盖先写的。两个任务错开一刻钟，

@@ -1,0 +1,158 @@
+"""重点小区二手房成交初始种子数据（来自个人提供的 5 张西安房小团截图，共 113 条）。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+
+
+@dataclass(frozen=True)
+class CommunityDealRow:
+    """小区二手房成交明细记录。"""
+
+    deal_date: date
+    ym: str
+    community_name: str
+    area_sqm: float
+    total_price_wan: float
+    unit_price_yuan: int
+    unit_price_approx: bool
+    layout: str
+    source: str = "西安房小团"
+
+
+RAW_COMMUNITY_DEALS: tuple[dict, ...] = (
+    {"name": "天谷时代", "date": "2026-10-25", "area": 133, "total": 233, "note": "3室2厅", "unitWan": 1.75, "discount": 45.5},
+    {"name": "天谷时代", "date": "2026-10-20", "area": 118, "total": 201, "note": "3室2厅", "unitWan": 1.71, "discount": 17.2},
+    {"name": "天谷时代", "date": "2026-10-10", "area": 128, "total": 242, "note": "3室2厅", "unitWan": 1.88, "discount": 15.5},
+    {"name": "天谷时代", "date": "2026-10-08", "area": 133, "total": 232, "note": "3室2厅", "unitWan": 1.74, "discount": 37.2},
+    {"name": "天谷时代", "date": "2026-10-01", "area": 118, "total": 203, "note": "3室2厅", "unitWan": 1.72, "discount": 16.5},
+    {"name": "天谷时代", "date": "2026-09-27", "area": 116, "total": 194, "note": "3室2厅", "unitWan": 1.66, "discount": 11},
+    {"name": "中海学仕里", "date": "2026-11-15", "area": 115, "total": 251, "note": "3室2厅", "unitWan": 2.19, "discount": 23.1},
+    {"name": "中海学仕里", "date": "2026-11-10", "area": 130, "total": 286, "note": "3室1厅", "unitWan": 2.2, "discount": 25.5},
+    {"name": "中海学仕里", "date": "2026-10-28", "area": 143, "total": 322, "note": "4室2厅", "unitWan": 2.25, "discount": 27.2},
+    {"name": "中海学仕里", "date": "2026-10-09", "area": 113, "total": 243, "note": "3室2厅", "unitWan": 2.14, "discount": 22},
+    {"name": "中海学仕里", "date": "2026-09-27", "area": 113, "total": 242, "note": "3室1厅", "unitWan": 2.14, "discount": 14},
+    {"name": "中海学仕里", "date": "2026-09-24", "area": 143, "total": 321, "note": "4室2厅", "unitWan": 2.24, "discount": 19},
+    {"name": "中海学仕里", "date": "2026-09-24", "area": 129, "total": 277, "note": "3室2厅", "unitWan": 2.14, "discount": 18},
+    {"name": "中海学仕里", "date": "2026-08-25", "area": 113, "total": 244, "note": "3室1厅", "unitWan": 2.15, "discount": 14},
+    {"name": "中海学仕里", "date": "2026-08-22", "area": 143, "total": 317, "note": "4室2厅", "unitWan": 2.21, "discount": 22},
+    {"name": "中海学仕里", "date": "2026-08-16", "area": 113, "total": 252, "note": "3室2厅", "unitWan": 2.22, "discount": 20},
+    {"name": "中海学仕里", "date": "2026-07-18", "area": 113, "total": 238, "note": "3室2厅", "unitWan": 2.11, "discount": 18.1},
+    {"name": "中海学仕里", "date": "2026-05-31", "area": 115, "total": 260, "note": "3室2厅", "unitWan": 2.26, "discount": 8},
+    {"name": "中海学仕里", "date": "2026-05-30", "area": 113, "total": 265, "note": "3室2厅", "unitWan": 2.34, "discount": 4},
+    {"name": "中海学仕里", "date": "2026-05-07", "area": 130, "total": 292, "note": "3室2厅", "unitWan": 2.24, "discount": 26},
+    {"name": "中海学仕里", "date": "2026-05-07", "area": 113, "total": 275, "note": "3室2厅", "unitWan": 2.43, "discount": 10},
+    {"name": "中海学仕里", "date": "2026-05-02", "area": 130, "total": 290, "note": "3室2厅", "unitWan": 2.22, "discount": 25},
+    {"name": "中海学仕里", "date": "2026-04-23", "area": 112, "total": 266, "note": "3室2厅", "unitWan": 2.37, "discount": 13.9},
+    {"name": "中海学仕里", "date": "2026-04-05", "area": 113, "total": 268, "note": "3室1厅", "unitWan": 2.37, "discount": 16.5},
+    {"name": "中海学仕里", "date": "2026-03-28", "area": 113, "total": 266, "note": "3室2厅", "unitWan": 2.35, "discount": 3.3},
+    {"name": "中海学仕里", "date": "2026-03-23", "area": 143, "total": 308, "note": "4室2厅", "unitWan": 2.15, "discount": 49.5},
+    {"name": "中海学仕里", "date": "2026-03-19", "area": 143, "total": 380, "note": "4室2厅", "unitWan": 2.65, "discount": 32},
+    {"name": "中海学仕里", "date": "2026-03-13", "area": 112, "total": 249, "note": "3室2厅", "unitWan": 2.22, "discount": 15.5},
+    {"name": "中海学仕里", "date": "2026-03-12", "area": 112, "total": 270, "note": "3室1厅", "unitWan": 2.41, "discount": 21.4},
+    {"name": "中海学仕里", "date": "2026-03-06", "area": 130, "total": 294, "note": "3室2厅", "unitWan": 2.25, "discount": 20.8},
+    {"name": "中海学仕里", "date": "2026-02-06", "area": 113, "total": 261, "note": "3室2厅", "unitWan": 2.31, "discount": 38.7},
+    {"name": "中海学仕里", "date": "2026-01-27", "area": 114, "total": 265, "note": "3室2厅", "unitWan": 2.31, "discount": 25},
+    {"name": "中海学仕里", "date": "2026-01-24", "area": 130, "total": 300, "note": "3室2厅", "unitWan": 2.3, "discount": 20},
+    {"name": "中海学仕里", "date": "2026-01-23", "area": 130, "total": 295, "note": "3室2厅", "unitWan": 2.26, "discount": 20},
+    {"name": "中海学仕里", "date": "2026-01-18", "area": 113, "total": 261, "note": "3室2厅", "unitWan": 2.3, "discount": 18},
+    {"name": "中海学仕里", "date": "2026-01-12", "area": 113, "total": 262, "note": "3室1厅", "unitWan": 2.31, "discount": 18},
+    {"name": "中海学仕里", "date": "2026-01-04", "area": 113, "total": 266, "note": "3室2厅", "unitWan": 2.35, "discount": 12},
+    {"name": "中海学仕里", "date": "2025-12-07", "area": 115, "total": 264, "note": "3室1厅", "unitWan": 2.3, "discount": 19.5},
+    {"name": "中海学仕里", "date": "2025-12-06", "area": 112, "total": 282, "note": "3室2厅", "unitWan": 2.51, "discount": 13},
+    {"name": "中海学仕里", "date": "2025-11-17", "area": 115, "total": 268, "note": "3室2厅", "unitWan": 2.33, "discount": 15},
+    {"name": "中海学仕里", "date": "2025-11-13", "area": 114, "total": 286, "note": "3室2厅", "unitWan": 2.5, "discount": 24},
+    {"name": "中海学仕里", "date": "2025-11-01", "area": 113, "total": 269, "note": "3室1厅", "unitWan": 2.38, "discount": 18.3},
+    {"name": "中海学仕里", "date": "2025-10-21", "area": 113, "total": 270, "note": "3室1厅", "unitWan": 2.38, "discount": 13.8},
+    {"name": "中海学仕里", "date": "2025-10-14", "area": 114, "total": 292, "note": "3室2厅", "unitWan": 2.55, "discount": 17},
+    {"name": "中海学仕里", "date": "2025-10-11", "area": 112, "total": 285, "note": "3室2厅", "unitWan": 2.54, "discount": 4.8},
+    {"name": "中海学仕里", "date": "2025-09-22", "area": 143, "total": 370, "note": "4室1厅", "unitWan": 2.58, "discount": 21},
+    {"name": "中海学仕里", "date": "2025-09-04", "area": 112, "total": 283, "note": "3室1厅", "unitWan": 2.52, "discount": 11.8},
+    {"name": "中海学仕里", "date": "2025-08-31", "area": 112, "total": 279, "note": "3室2厅", "unitWan": 2.48, "discount": 10},
+    {"name": "中海学仕里", "date": "2025-07-21", "area": 113, "total": 283, "note": "3室2厅", "unitWan": 2.51, "discount": 6.1},
+    {"name": "中海学仕里", "date": "2025-07-04", "area": 113, "total": 282, "note": "3室1厅", "unitWan": 2.49, "discount": 9},
+    {"name": "中海学仕里", "date": "2025-06-15", "area": 115, "total": 278, "note": "3室2厅", "unitWan": 2.42, "discount": 10.2},
+    {"name": "中海学仕里", "date": "2025-06-08", "area": 113, "total": 285, "note": "3室2厅", "unitWan": 2.52, "discount": 7.5},
+    {"name": "中海学仕里", "date": "2025-06-07", "area": 113, "total": 288, "note": "3室2厅", "unitWan": 2.54, "discount": 11},
+    {"name": "中海学仕里", "date": "2025-06-02", "area": 115, "total": 288, "note": "3室2厅", "unitWan": 2.51, "discount": 20.7},
+    {"name": "中海学仕里", "date": "2025-05-24", "area": 112, "total": 289, "note": "3室2厅", "unitWan": 2.58, "discount": 9.2},
+    {"name": "中海学仕里", "date": "2025-05-21", "area": 113, "total": 287, "note": "3室2厅", "unitWan": 2.53, "discount": 8},
+    {"name": "中海学仕里", "date": "2025-05-20", "area": 114, "total": 304, "note": "3室1厅", "unitWan": 2.66, "discount": 15.3},
+    {"name": "中海学仕里", "date": "2025-05-20", "area": 113, "total": 293, "note": "3室2厅", "unitWan": 2.59, "discount": 7},
+    {"name": "中海学仕里", "date": "2025-05-17", "area": 168, "total": 503, "note": "4室2厅", "unitWan": 2.98, "discount": 16},
+    {"name": "中海学仕里", "date": "2025-04-27", "area": 113, "total": 290, "note": "3室2厅", "unitWan": 2.56, "discount": 7},
+    {"name": "中海学仕里", "date": "2025-04-25", "area": 114, "total": 294, "note": "3室1厅", "unitWan": 2.57, "discount": 4.3},
+    {"name": "中海学仕里", "date": "2025-04-07", "area": 113, "total": 294, "note": "3室2厅", "unitWan": 2.59, "discount": 5},
+    {"name": "中海学仕里", "date": "2025-04-03", "area": 113, "total": 287, "note": "3室2厅", "unitWan": 2.53, "discount": 11},
+    {"name": "中海学仕里", "date": "2025-04-02", "area": 129, "total": 348, "note": "3室2厅", "unitWan": 2.69, "discount": 16},
+    {"name": "中海学仕里", "date": "2025-03-29", "area": 115, "total": 291, "note": "3室2厅", "unitWan": 2.53, "discount": 4},
+    {"name": "中海学仕里", "date": "2025-03-27", "area": 112, "total": 278, "note": "3室2厅", "unitWan": 2.47, "discount": 16.7},
+    {"name": "中海学仕里", "date": "2025-03-22", "area": 113, "total": 296, "note": "3室2厅", "unitWan": 2.61, "discount": 13},
+    {"name": "中海学仕里", "date": "2025-03-20", "area": 114, "total": 300, "note": "3室2厅", "unitWan": 2.62, "discount": 11},
+    {"name": "中海学仕里", "date": "2025-03-19", "area": 115, "total": 291, "note": "3室2厅", "unitWan": 2.53, "discount": 12.5},
+    {"name": "中海学仕里", "date": "2025-03-15", "area": 114, "total": 306, "note": "3室2厅", "unitWan": 2.67, "discount": 22},
+    {"name": "中海学仕里", "date": "2025-03-01", "area": 113, "total": 298, "note": "3室2厅", "unitWan": 2.63, "discount": 7},
+    {"name": "中海学仕里", "date": "2025-02-16", "area": 114, "total": 300, "note": "3室2厅", "unitWan": 2.62, "discount": 20},
+    {"name": "保利天汇", "date": "2026-11-02", "area": 129, "total": 202, "note": "3室2厅", "unitWan": 1.57, "discount": 58},
+    {"name": "保利天汇", "date": "2026-10-18", "area": 129, "total": 208, "note": "3室2厅", "unitWan": 1.62, "discount": 27.5},
+    {"name": "保利天汇", "date": "2026-10-17", "area": 142, "total": 220, "note": "3室1厅", "unitWan": 1.55, "discount": 59.7},
+    {"name": "保利天汇", "date": "2026-10-04", "area": 129, "total": 204, "note": "3室2厅", "unitWan": 1.58, "discount": 10.6},
+    {"name": "保利天汇", "date": "2026-09-13", "area": 129, "total": 204, "note": "3室2厅", "unitWan": 1.58, "discount": 15.4},
+    {"name": "保利天汇", "date": "2026-09-12", "area": 129, "total": 204, "note": "3室2厅", "unitWan": 1.58, "discount": 11},
+    {"name": "保利天汇", "date": "2026-08-15", "area": 141, "total": 211, "note": "3室2厅", "unitWan": 1.49, "discount": 37},
+    {"name": "保利天汇", "date": "2026-08-10", "area": 143, "total": 210, "note": "4室2厅", "unitWan": 1.46, "discount": 28},
+    {"name": "保利天汇", "date": "2026-07-29", "area": 129, "total": 202, "note": "3室2厅", "unitWan": 1.57, "discount": 17.2},
+    {"name": "保利天汇", "date": "2026-07-26", "area": 127, "total": 194, "note": "3室2厅", "unitWan": 1.52, "discount": 21},
+    {"name": "保利天汇", "date": "2026-07-18", "area": 143, "total": 219, "note": "4室2厅", "unitWan": 1.53, "discount": 23.5},
+    {"name": "保利天汇", "date": "2026-06-14", "area": 128, "total": 201, "note": "3室2厅", "unitWan": 1.57, "discount": 18.5},
+    {"name": "保利天汇", "date": "2026-04-20", "area": 140, "total": 229, "note": "3室2厅", "unitWan": 1.64, "discount": 26},
+    {"name": "保利天汇", "date": "2026-04-19", "area": 139, "total": 223, "note": "3室2厅", "unitWan": 1.6, "discount": 21.2},
+    {"name": "保利天汇", "date": "2026-04-14", "area": 140, "total": 219, "note": "3室2厅", "unitWan": 1.56, "discount": 16},
+    {"name": "保利天汇", "date": "2026-04-07", "area": 141, "total": 225, "note": "3室2厅", "unitWan": 1.59, "discount": 18},
+    {"name": "保利天汇", "date": "2026-04-06", "area": 127, "total": 210, "note": "3室2厅", "unitWan": 1.64, "discount": 35},
+    {"name": "保利天汇", "date": "2026-04-03", "area": 141, "total": 223, "note": "3室2厅", "unitWan": 1.58, "discount": 18.2},
+    {"name": "保利天汇", "date": "2026-03-24", "area": 143, "total": 214, "note": "3室2厅", "unitWan": 1.5, "discount": 23.5},
+    {"name": "保利天汇", "date": "2026-03-24", "area": 129, "total": 203, "note": "3室2厅", "unitWan": 1.57, "discount": 22},
+    {"name": "保利天汇", "date": "2025-11-29", "area": 143, "total": 244, "note": "3室2厅", "unitWan": 1.7, "discount": 31},
+    {"name": "保利天汇", "date": "2025-11-23", "area": 128, "total": 227, "note": "3室1厅", "unitWan": 1.77, "discount": 17.4},
+    {"name": "保利天汇", "date": "2025-10-07", "area": 141, "total": 255, "note": "3室2厅", "unitWan": 1.8, "discount": 15},
+    {"name": "保利天汇", "date": "2025-09-17", "area": 143, "total": 231, "note": "4室2厅", "unitWan": 1.61, "discount": 29},
+    {"name": "保利天汇", "date": "2025-08-31", "area": 128, "total": 241, "note": "3室2厅", "unitWan": 1.88, "discount": 27},
+    {"name": "保利天汇", "date": "2025-07-27", "area": 143, "total": 267, "note": "4室2厅", "unitWan": 1.86, "discount": 38},
+    {"name": "保利云谷天汇", "date": "2026-10-29", "area": 125, "total": 228, "note": "3室2厅", "unitWan": 1.82, "discount": 62},
+    {"name": "保利云谷天汇", "date": "2026-10-05", "area": 142, "total": 249, "note": "4室2厅", "unitWan": 1.74, "discount": 13},
+    {"name": "保利云谷天汇", "date": "2026-09-12", "area": 125, "total": 225, "note": "3室2厅", "unitWan": 1.8, "discount": 19.5},
+    {"name": "保利云谷天汇", "date": "2026-08-16", "area": 125, "total": 225, "note": "3室2厅", "unitWan": 1.79, "discount": 15},
+    {"name": "保利云谷天汇", "date": "2026-08-01", "area": 142, "total": 250, "note": "4室2厅", "unitWan": 1.75, "discount": 29.5},
+    {"name": "保利云谷天汇", "date": "2026-07-30", "area": 125, "total": 206, "note": "3室2厅", "unitWan": 1.64, "discount": 29},
+    {"name": "保利云谷天汇", "date": "2026-07-26", "area": 142, "total": 250, "note": "4室2厅", "unitWan": 1.76, "discount": 42.5},
+    {"name": "保利云谷天汇", "date": "2026-07-10", "area": 142, "total": 270, "note": "4室2厅", "unitWan": 1.89, "discount": 19},
+    {"name": "保利云谷天汇", "date": "2026-06-19", "area": 124, "total": 216, "note": "3室2厅", "unitWan": 1.73, "discount": 24},
+    {"name": "保利云谷天汇", "date": "2026-05-05", "area": 143, "total": 288, "note": "4室2厅", "unitWan": 2.01, "discount": 30.5},
+    {"name": "保利云谷天汇", "date": "2026-04-11", "area": 125, "total": 233, "note": "3室2厅", "unitWan": 1.86, "discount": 15.7},
+    {"name": "中国铁建西派樘樾", "date": "2025-09-16", "area": 222, "total": 480, "note": "4室2厅", "unitWan": 2.16, "discount": 30},
+    {"name": "中国铁建西派樘樾", "date": "2025-07-13", "area": 189, "total": 340, "note": "4室2厅", "unitWan": 1.79, "discount": 55.5},
+    {"name": "中国铁建西派樘樾", "date": "2025-07-04", "area": 190, "total": 359, "note": "4室2厅", "unitWan": 1.89, "discount": 56},
+    {"name": "中国铁建西派樘樾", "date": "2025-03-16", "area": 171, "total": 361, "note": "4室2厅", "unitWan": 2.1, "discount": 34},
+)
+
+
+def load_seed_community_deals() -> list[CommunityDealRow]:
+    """返回经过类型转换的 113 条初始小区成交记录。"""
+    rows: list[CommunityDealRow] = []
+    for item in RAW_COMMUNITY_DEALS:
+        dt_str = str(item["date"])
+        rows.append(
+            CommunityDealRow(
+                deal_date=date.fromisoformat(dt_str),
+                ym=dt_str[:7],
+                community_name=str(item["name"]),
+                area_sqm=float(item["area"]),
+                total_price_wan=float(item["total"]),
+                unit_price_yuan=round(float(item["unitWan"]) * 10000),
+                unit_price_approx=True,
+                layout=str(item.get("note") or ""),
+            )
+        )
+    return rows

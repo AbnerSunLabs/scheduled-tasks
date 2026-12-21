@@ -67,6 +67,12 @@ GitHub Actions 定时任务：将 **Yahoo Finance（yfinance）** ETF 日 K、�
 - 闹钟：工作日北京 20:30 / 21:30，和指数收盘同一组时点。库里缺当天的行时它只计数、照样算成功，所以每一次都排在 ETF 当日日 K 的一次重试之后（19:15、20:15）。定时入口带 `--from-pool`，只比对沪市 ETF，跳过指数和估值那一半。当天已经成功比对过就不再叫。带日期，休市跳过。
 - 入口：`python -m scheduled_tasks.jobs.sync_official_cross_check`（见 [doc/official-cross-check.md](doc/official-cross-check.md)）
 
+### 西安楼市数据同步
+
+- 同步 4 个官方数据源至 Supabase 只读表（仅 `authenticated` 可读）：国家统计局 70 城二手住宅价格指数（`real_estate_nbs_70city`）、西安住建局二手住宅网签月报（`real_estate_xian_zjj_monthly`）、中国货币网 LPR 月度报价（`real_estate_lpr_monthly`）、西安市公共资源交易中心住宅用地成交（`real_estate_xian_land_deals`），另维护房小团小区成交表（`real_estate_community_deals`）。
+- 入口：`python -m scheduled_tasks.jobs.sync_xian_real_estate --mode incremental|full`。
+- 闹钟：周日北京 10:00 / 11:00（与 ETF 复权巡检同槽位，无写冲突，不挂 A 股交易日闸门），当天已存在成功记录时跳过 11:00 重试档。
+
 ### 共享 RLS（历史 cockpit migration）
 
 - 函数与共享表 policy：`src/scheduled_tasks/models/migrations/20260710_cockpit_ledger_and_fx_rates.sql`（历史文件名保留；曾建账本 12 表与 `fx_rates`）

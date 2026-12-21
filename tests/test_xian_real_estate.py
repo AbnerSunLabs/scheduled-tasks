@@ -1,0 +1,138 @@
+"""西安楼市解析器与种子数据单元测试。"""
+
+from __future__ import annotations
+
+from datetime import date
+
+from scheduled_tasks.real_estate.community_seed import load_seed_community_deals
+from scheduled_tasks.real_estate.lpr_client import parse_lpr_records
+from scheduled_tasks.real_estate.nbs_70city import infer_base_year, parse_nbs_70city_html
+from scheduled_tasks.real_estate.xian_land import (
+    classify_district,
+    extract_parcel_codes,
+    parse_announcement_html,
+    parse_result_html,
+)
+from scheduled_tasks.real_estate.xian_zjj import parse_zjj_monthly_html
+
+
+def test_parse_lpr_records_filters_invalid_and_parses_valid():
+    payload = {
+        "records": [
+            {"showDateCN": "2026-12-21", "1Y": "3.00", "5Y": "3.50"},
+            {"showDateCN": "2025-05-20", "1Y": "3.00", "5Y": "3.50"},
+            {"showDateCN": "", "1Y": "3.00", "5Y": "3.50"},
+            {"showDateCN": "2025-04-20", "1Y": "99.0", "5Y": "3.60"},
+            {"showDateCN": "2019-07-20", "1Y": "4.31", "5Y": "---"},
+        ]
+    }
+    rows = parse_lpr_records(payload)
+    assert len(rows) == 2
+    assert rows[0].ym == "2026-12"
+    assert rows[0].published_date == date(2026, 12, 21)
+    assert rows[0].lpr_5y == 3.5
+
+
+def test_parse_zjj_monthly_html_strictly_separates_total_and_residential():
+    html = """
+    <html><body>
+      <h1>2026年11月份二手房网签情况</h1>
+      <p>发布时间：2026-12-07</p>
+      <p>2026年11月，全市存量房（二手房）网签备案面积106.46万平方米，
+      其中，二手住宅网签备案8694套，面积88.97万平方米。</p>
+    </body></html>
+    """
+    row = parse_zjj_monthly_html(html, "https://zjj.xa.gov.cn/example.html")
+    assert row is not None
+    assert row.ym == "2026-11"
+    assert row.total_area_wan_sqm == 106.46
+    assert row.res_units == 8694
+    assert row.res_area_wan_sqm == 88.97
+    assert row.published_date == date(2026, 12, 7)
+
+
+def test_infer_base_year_boundaries():
+    assert infer_base_year("2015-12") == 2010
+    assert infer_base_year("2016-01") == 2015
+    assert infer_base_year("2020-12") == 2015
+    assert infer_base_year("2021-01") == 2020
+    assert infer_base_year("2025-12") == 2020
+    assert infer_base_year("2026-01") == 2025
+
+
+def test_parse_nbs_70city_html_extracts_table2_and_table4():
+    cities = [
+        "北京", "天津", "石家庄", "太原", "呼和浩特", "沈阳", "大连", "长春", "哈尔滨", "上海",
+        "南京", "杭州", "宁波", "合肥", "福州", "厦门", "南昌", "济南", "青岛", "郑州",
+        "武汉", "长沙", "广州", "深圳", "南宁", "海口", "重庆", "成都", "贵阳", "昆明",
+        "西安", "兰州", "西宁", "银川", "乌鲁木齐", "唐山", "秦皇岛", "包头", "丹东", "锦州",
+        "吉林", "牡丹江", "无锡", "徐州", "扬州", "温州", "金华", "蚌埠", "安庆", "泉州",
+        "九江", "赣州", "烟台", "济宁", "洛阳", "平顶山", "宜昌", "襄阳", "岳阳", "常德",
+        "韶关", "湛江", "惠州", "桂林", "北海", "三亚", "泸州", "南充", "遵义", "大理",
+    ]
+    t1_rows = "".join(
+        f"<tr><td>{c}</td><td>100.0</td><td>98.0</td><td>98.0</td></tr>" for c in cities
+    )
+    t2_rows = "".join(
+        f"<tr><td>{c}</td><td>{'99.6' if c == '西安' else '99.7'}</td><td>{'96.3' if c == '西安' else '95.0'}</td><td>93.0</td></tr>"
+        for c in cities
+    )
+    t4_rows = "".join(
+        f"<tr><td>{c}</td><td>99.4</td><td>96.0</td><td>{'99.5' if c == '西安' else '99.6'}</td><td>{'96.1' if c == '西安' else '95.2'}</td><td>99.8</td><td>96.5</td></tr>"
+        for c in cities
+    )
+    html = f"""
+    <html><body>
+      <h1>2026年11月份70个大中城市商品住宅销售价格变动情况</h1>
+      <table>{t1_rows}</table>
+      <table>{t2_rows}</table>
+      <table>{t1_rows}</table>
+      <table>{t4_rows}</table>
+    </body></html>
+    """
+    rows = parse_nbs_70city_html(html, "https://www.stats.gov.cn/sj/zxfb/202612/t20261215_1966077.html")
+    assert len(rows) == 70
+    xa = next(r for r in rows if r.city == "西安")
+    assert xa.ym == "2026-11"
+    assert xa.base_year == 2025
+    assert xa.all_mom == 99.6
+    assert xa.all_yoy == 96.3
+    assert xa.mid_mom == 99.5
+    assert xa.mid_yoy == 96.1
+    assert xa.published_date == date(2026, 12, 15)
+
+
+def test_xian_land_parsers_and_district_classification():
+    assert extract_parcel_codes("GX3-18-4、 GX3-18-5") == ["GX3-18-4", "GX3-18-5"]
+    assert classify_district("GX3-18-4", "高新区星虹路以东") == "高新区"
+    assert classify_district("YL2-7-308", "阎良区") == "阎良区"
+
+    ann_html = """
+    <table>
+      <tr><th>宗地序号</th><th>地籍编号</th><th>宗地位置</th><th>出让面积</th><th>用途</th><th>地上建筑面积</th><th>容积率</th></tr>
+      <tr><td>1</td><td>GX3-18-4</td><td>高新区星虹路以东</td><td>53960平方米（80.94亩）</td><td>住宅</td><td>64752-134900</td><td>1.2≤R≤2.5</td></tr>
+    </table>
+    """
+    parcels = parse_announcement_html(ann_html, "2026-05-01")
+    assert len(parcels) == 1
+    assert parcels[0]["code"] == "GX3-18-4"
+    assert parcels[0]["mu"] == 80.94
+    assert parcels[0]["gfa"] == 134900.0
+
+    res_html = """
+    <table>
+      <tr><th>序号</th><th>地籍编号</th><th>竞得人</th><th>成交价（万元）</th></tr>
+      <tr><td>1</td><td>GX3-18-4</td><td>西安中海兴东置业有限公司</td><td>172150</td></tr>
+    </table>
+    """
+    deals = parse_result_html(res_html, "2026-05-29", "http://sxggzyjy.xa.gov.cn/example.html")
+    assert len(deals) == 1
+    assert deals[0]["price"] == 172150.0
+
+
+def test_community_seed_count_and_integrity():
+    rows = load_seed_community_deals()
+    assert len(rows) == 113
+    names = {r.community_name for r in rows}
+    assert names == {"中海学仕里", "保利天汇", "保利云谷天汇", "天谷时代", "中国铁建西派樘樾"}
+    assert all(r.area_sqm > 0 and r.total_price_wan > 0 and r.unit_price_yuan > 0 for r in rows)
