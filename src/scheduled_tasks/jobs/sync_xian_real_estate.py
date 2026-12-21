@@ -49,7 +49,7 @@ def run_sync(*, database_url: str, mode: str = "incremental", seed_community: bo
 
         # 1. 国家统计局 70 城
         try:
-            max_pages = 30 if mode == "full" else 4
+            max_pages = 80 if mode == "full" else 4
             nbs_rows = fetch_nbs_70city_history(max_index_pages=max_pages)
             count = upsert_nbs_70city(conn, nbs_rows)
             meta["counts"]["nbs_70city"] = count
