@@ -53,6 +53,21 @@ def test_parse_zjj_monthly_html_strictly_separates_total_and_residential():
     assert row.res_area_wan_sqm == 88.97
     assert row.published_date == date(2026, 12, 7)
 
+    # 兼容 2022–2023 年旧版括号写法：「住宅网签备案面积62.62万平方米（6472套）」
+    legacy_html = """
+    <html><body>
+      <h1>2022年8月份二手房网签情况</h1>
+      <p>发布时间：2022-09-02</p>
+      <p>8月份，全市存量房（二手房）网签备案面积65.42万平方米；其中，住宅网签备案面积62.62万平方米（6472套）。</p>
+    </body></html>
+    """
+    legacy = parse_zjj_monthly_html(legacy_html, "https://zjj.xa.gov.cn/legacy.html")
+    assert legacy is not None
+    assert legacy.ym == "2022-08"
+    assert legacy.total_area_wan_sqm == 65.42
+    assert legacy.res_units == 6472
+    assert legacy.res_area_wan_sqm == 62.62
+
 
 def test_infer_base_year_boundaries():
     assert infer_base_year("2015-12") == 2010

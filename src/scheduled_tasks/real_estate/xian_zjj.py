@@ -55,7 +55,7 @@ def parse_zjj_monthly_html(html: str, source_url: str) -> XianZjjMonthlyRow | No
     )
     if not m_res:
         m_res_alt = re.search(
-            r"(?:其中[，,]?)?(?:二手)?住宅网签备案面积\s*(\d+(?:\.\d+)?)\s*万(?:平方米|㎡)[，,、\s]*(?:共\s*)?(\d[\d,]*)\s*套",
+            r"(?:其中[，,]?)?(?:二手)?住宅网签备案面积\s*(\d+(?:\.\d+)?)\s*万(?:平方米|㎡)[，,、\s（(]*(?:共\s*)?(\d[\d,]*)\s*套",
             search_scope,
         )
         if not m_res_alt:
@@ -107,7 +107,7 @@ def fetch_xian_zjj_history(*, max_pages: int = 8) -> list[XianZjjMonthlyRow]:
                 raise
             break
         found = re.findall(
-            r'<a[^>]+href="(/zw/zfxxgkml/zwxx/gsgg/fcscjy/\d+\.html)"[^>]*title="([^"]+)"',
+            r'<a[^>]+href="(/zw/zfxxgkml/zwxx/gsgg/fcscjy/[a-zA-Z0-9]+\.html)"[^>]*title="([^"]+)"',
             html,
         )
         if not found:
