@@ -187,7 +187,14 @@ jobs:
           if summary_path.is_file():
               d = json.loads(summary_path.read_text(encoding="utf-8"))
               status = str(d.get("status", ""))
-              title = "ETF日K同步部分成功" if status == "partial" else "ETF日K同步失败"
+              title = "ETF日K同步失败"
+              if status == "partial":
+                  title = "ETF 日 K 同步未完成"
+                  # 任务级异常用 "*" 标记，不能算作失败的 ETF。
+                  failed_codes = {error.get("code") for error in d.get("error_summary") or []}
+                  failed_codes.difference_update({None, "*"})
+                  if failed_codes:
+                      title += f"（{len(failed_codes)} 只失败）"
               refreshed = ",".join(d.get("refreshed_codes") or []) or "-"
               skipped = len(d.get("skipped_codes") or [])
               detect_failed = ",".join(d.get("detect_failed_codes") or []) or "-"

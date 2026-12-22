@@ -19,6 +19,7 @@ from typing import Any
 from scheduled_tasks.config import load_settings
 from scheduled_tasks.db import (
     connect,
+    count_complete_etf_daily_bars,
     count_etf_rows,
     create_sync_run,
     existing_trade_dates,
@@ -392,21 +393,41 @@ def run_sync(args: argparse.Namespace) -> int:
             summary.snapshot_date_max = pool_meta.get("snapshot_date_max")
 
             session_date = getattr(args, "session_date", None)
+            backfill_prev_day = bool(getattr(args, "backfill_prev_day", False))
+            require_end_date = bool(getattr(args, "require_end_date", False))
             meta: dict[str, Any] = {
                 "mode": args.mode,
                 "lookback_days": args.lookback_days,
                 "adj_epsilon": args.adj_epsilon,
                 "force": bool(args.force),
                 "session_date": session_date.isoformat() if session_date is not None else None,
-                "backfill_prev_day": bool(getattr(args, "backfill_prev_day", False)),
-                "require_end_date": bool(getattr(args, "require_end_date", False)),
+                "backfill_prev_day": backfill_prev_day,
+                "require_end_date": require_end_date,
                 "end": args.end.isoformat() if args.end is not None else None,
                 "price_source": PRICE_SOURCE,
                 **pool_meta,
             }
             run_id = create_sync_run(conn, JOB_NAME, codes, meta=meta)
 
-            for idx, etf_code in enumerate(codes):
+            pending_codes = codes
+            target = args.end
+            if (
+                args.mode == "incremental"
+                and backfill_prev_day
+                and require_end_date
+                and not args.force
+                and args.start is None
+                and target is not None
+                and target == resolve_effective_end(target)
+                and count_complete_etf_daily_bars(conn, codes, target) == len(codes)
+            ):
+                summary.skipped_codes.extend(codes)
+                summary.max_trade_date = target.isoformat()
+                success_codes.extend(codes)
+                pending_codes = ()
+                print(f"[etf] {target} 日 K 已齐（{len(codes)} 只），跳过补跑")
+
+            for idx, etf_code in enumerate(pending_codes):
                 try:
                     print(f"[etf] syncing {etf_code} mode={args.mode}")
                     if args.mode in {"full", "incremental"}:
@@ -418,7 +439,7 @@ def run_sync(args: argparse.Namespace) -> int:
                             cli_start=args.start,
                             cli_end=args.end,
                             summary=summary,
-                            require_end_date=bool(getattr(args, "require_end_date", False)),
+                            require_end_date=require_end_date,
                         )
                         conn.commit()
                         success_codes.append(etf_code)
@@ -455,7 +476,7 @@ def run_sync(args: argparse.Namespace) -> int:
                     failures.append(_error_summary(etf_code, error))
                     print(f"[etf] failed {etf_code}: {error}")
                     print(traceback.format_exc())
-                if idx + 1 < len(codes):
+                if idx + 1 < len(pending_codes):
                     time.sleep(INTER_SYMBOL_DELAY_SEC)
 
             finish_meta: dict[str, Any] = {

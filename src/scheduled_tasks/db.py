@@ -265,6 +265,26 @@ def fetch_etf_pool(
         return list(cur.fetchall())
 
 
+def count_complete_etf_daily_bars(
+    conn: Connection[dict[str, Any]], codes: Sequence[str], trade_date: date
+) -> int:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select count(*) as count
+            from public.etf_daily
+            where etf_code = any(%s) and trade_date = %s
+              and open is not null and high is not null and low is not null
+              and close is not null
+              and open_qfq is not null and high_qfq is not null and low_qfq is not null
+              and close_qfq is not null
+            """,
+            (list(codes), trade_date),
+        )
+        row = cur.fetchone()
+    return int(row["count"]) if row else 0
+
+
 def get_etf_max_trade_date(conn: Connection[dict[str, Any]], etf_code: str) -> date | None:
     with conn.cursor() as cur:
         cur.execute(

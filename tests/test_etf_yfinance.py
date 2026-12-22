@@ -1,6 +1,7 @@
 """yfinance ETF merge unit tests（不连远端）。"""
 
 from datetime import date, datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
@@ -12,6 +13,7 @@ from scheduled_tasks.etf.yfinance_client import (
     build_daily_bars,
     to_yahoo_symbol,
 )
+from scheduled_tasks.jobs import sync_etf_kline_yfinance as etf_job
 from scheduled_tasks.jobs.sync_etf_kline_yfinance import (
     SyncSummary,
     _needs_adj_refresh,
@@ -496,6 +498,62 @@ def test_incremental_strict_mode_rejects_unclosed_intraday_target(
             summary=summary,
             require_end_date=True,
         )
+
+
+@pytest.mark.parametrize(
+    ("backfill", "strict", "complete_count", "query_expected", "skip_expected"),
+    [
+        (True, True, 2, True, True),
+        (True, True, 1, True, False),
+        (True, False, 2, False, False),
+        (False, True, 2, False, False),
+    ],
+    ids=["complete-pool", "missing-bar", "unconfirmed-trading-date", "daily-sync"],
+)
+def test_morning_backfill_checks_target_date_before_fetching(
+    monkeypatch: pytest.MonkeyPatch,
+    backfill: bool,
+    strict: bool,
+    complete_count: int,
+    query_expected: bool,
+    skip_expected: bool,
+) -> None:
+    target = date(2026, 12, 21)
+    codes = ("510300", "513050")
+    conn = MagicMock()
+    connection = MagicMock()
+    connection.__enter__.return_value = conn
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = {"count": complete_count}
+    finish = MagicMock()
+    sync = MagicMock(return_value=1)
+    write_summary = MagicMock()
+    monkeypatch.setattr(etf_job, "load_settings", lambda: SimpleNamespace(database_url="test"))
+    monkeypatch.setattr(etf_job, "connect", lambda _url: connection)
+    monkeypatch.setattr(etf_job, "resolve_pool_codes", lambda *_args: (codes, {}))
+    monkeypatch.setattr(etf_job, "create_sync_run", lambda *_args, **_kwargs: 1)
+    monkeypatch.setattr(etf_job, "finish_sync_run", finish)
+    monkeypatch.setattr(etf_job, "_sync_full_or_incremental_one", sync)
+    monkeypatch.setattr(etf_job, "resolve_effective_end", lambda _end: target)
+    monkeypatch.setattr(etf_job, "write_summary", write_summary)
+    monkeypatch.setattr(etf_job, "INTER_SYMBOL_DELAY_SEC", 0)
+    args = etf_job.build_parser().parse_args(["--mode", "incremental"])
+    args.session_date = date(2026, 12, 22)
+    args.end = target
+    args.backfill_prev_day = backfill
+    args.require_end_date = strict
+
+    assert etf_job.run_sync(args) == 0
+    if query_expected:
+        assert cursor.execute.call_args.args[1] == (list(codes), target)
+    else:
+        cursor.execute.assert_not_called()
+    assert [call.args[1] for call in sync.call_args_list] == ([] if skip_expected else list(codes))
+    summary = write_summary.call_args.args[0]
+    assert summary.status == "success"
+    assert summary.failure_count == 0
+    assert summary.skipped_codes == (list(codes) if skip_expected else [])
+    assert finish.call_args.args[2:4] == (list(codes), [])
 
 
 def test_morning_alarm_sql_requires_strict_end_date_and_backfill_flag() -> None:
