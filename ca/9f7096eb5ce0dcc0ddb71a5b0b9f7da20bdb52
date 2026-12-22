@@ -1,0 +1,29 @@
+.github/workflows/sync-etf-kline.yml
+  s_b7a8c0ab105404::t_25a81e4f98ca95 190-191
+  s_b7a8c0ab105404::t_2ec2f0841e7a52 192-197
+README.md
+  s_b7a8c0ab105404::t_25e52b1fa9ab29 21
+  s_b7a8c0ab105404::t_2ec2f0841e7a52 82
+src/scheduled_tasks/db.py
+  s_b7a8c0ab105404::t_25e52b1fa9ab29 268-287
+src/scheduled_tasks/jobs/sync_etf_kline_yfinance.py
+  s_b7a8c0ab105404::t_25e52b1fa9ab29 22,396-397,404-405,412-430,442,479
+tests/test_etf_yfinance.py
+  s_b7a8c0ab105404::t_29a937cc58f0e2 4,16,503-558
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "ca9f7096eb5ce0dcc0ddb71a5b0b9f7da20bdb52",
+  "prompts": {},
+  "sessions": {
+    "s_b7a8c0ab105404": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29cc2-147d-7633-ac06-1b6b6d947cbb",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "AbnerSun <sunyujiejohn@sina.com>"
+    }
+  }
+}
