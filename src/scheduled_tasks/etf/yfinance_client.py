@@ -193,11 +193,25 @@ def build_daily_bars(
     return rows
 
 
+def is_flat_zero_volume_bar(row: dict[str, Any]) -> bool:
+    """识别 Yahoo 常见脏数据：用 4 位基金净值替换日 K（OHLC 全相等且成交量为 0）。"""
+    volume = row.get("volume")
+    if volume is not None and volume != 0:
+        return False
+    open_ = row.get("open")
+    high = row.get("high")
+    low = row.get("low")
+    close = row.get("close")
+    if open_ is None or high is None or low is None or close is None:
+        return False
+    return open_ == high == low == close
+
+
 def build_adj_only(
     df: pd.DataFrame,
     etf_code: str,
 ) -> list[dict[str, Any]]:
-    """仅前复权列（adj_check）；逻辑同 build_daily_bars。"""
+    """仅前复权列（adj_check）；跳过平盘零成交量的疑似净值脏行，避免覆盖真实复权 OHLC。"""
     full = build_daily_bars(df, etf_code)
     return [
         {
@@ -209,6 +223,7 @@ def build_adj_only(
             "close_qfq": r["close_qfq"],
         }
         for r in full
+        if not is_flat_zero_volume_bar(r)
     ]
 
 

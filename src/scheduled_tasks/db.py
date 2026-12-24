@@ -361,6 +361,8 @@ def upsert_etf_daily_bars(
 
     已有行 ``price_source`` 属于官网锁定集（``sse``/``szse``）时跳过 UPDATE，
     避免主写冲掉 ``--apply-official`` 纠偏的不复权 OHLC。
+    同时拦截 Yahoo 常见的“净值回填”脏行（``volume = 0`` 且 ``open=high=low=close``），
+    禁止覆盖库里已有真实成交记录（``volume > 0`` 或非平盘）的历史日 K。
     复权列刷新走 ``update_etf_adj_columns``（不跳过锁定行）。
     """
     values = list(rows)
@@ -394,6 +396,17 @@ def upsert_etf_daily_bars(
                 updated_at = now()
             where coalesce(etf_daily.price_source, '')
                   not in ({_ETF_DAILY_LOCKED_PRICE_SOURCES_SQL})
+              and not (
+                coalesce(excluded.volume, 0) = 0
+                and excluded.open = excluded.high
+                and excluded.high = excluded.low
+                and excluded.low = excluded.close
+                and (
+                  coalesce(etf_daily.volume, 0) > 0
+                  or etf_daily.open <> etf_daily.close
+                  or etf_daily.high <> etf_daily.low
+                )
+              )
             """,
             values,
         )

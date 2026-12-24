@@ -11,6 +11,7 @@ import pytest
 from scheduled_tasks.etf.yfinance_client import (
     build_adj_only,
     build_daily_bars,
+    is_flat_zero_volume_bar,
     to_yahoo_symbol,
 )
 from scheduled_tasks.jobs import sync_etf_kline_yfinance as etf_job
@@ -247,6 +248,49 @@ def test_adj_check_refreshes_qfq_and_records_partial_gap(
     assert not any(k.endswith("_hfq") for k in updated[0][0])
 
 
+def test_build_adj_only_skips_flat_zero_volume_nav_rows() -> None:
+    """Yahoo 用 4 位基金净值替换日 K（OHLC 全等且 volume=0）时，adj_check 必须跳过。"""
+    df = pd.DataFrame(
+        [
+            {
+                "date": date(2026, 12, 17),
+                "open": 4.078,
+                "high": 4.09,
+                "low": 4.062,
+                "close": 4.069,
+                "adj_close": 4.069,
+                "volume": 1642602258,
+            },
+            {
+                "date": date(2026, 12, 18),
+                "open": 4.0694,
+                "high": 4.0694,
+                "low": 4.0694,
+                "close": 4.0694,
+                "adj_close": 4.0694,
+                "volume": 0,
+            },
+            {
+                "date": date(2026, 12, 22),
+                "open": 4.032,
+                "high": 4.032,
+                "low": 4.032,
+                "close": 4.032,
+                "adj_close": 4.032,
+                "volume": 1000,  # 真实一字板（有成交量）不应跳过
+            },
+        ]
+    )
+    rows = build_adj_only(df, "510300")
+    assert [r["trade_date"] for r in rows] == [date(2026, 12, 17), date(2026, 12, 22)]
+    assert is_flat_zero_volume_bar(
+        {"open": 4.0694, "high": 4.0694, "low": 4.0694, "close": 4.0694, "volume": 0}
+    )
+    assert not is_flat_zero_volume_bar(
+        {"open": 4.032, "high": 4.032, "low": 4.032, "close": 4.032, "volume": 10.0}
+    )
+
+
 def test_upsert_etf_daily_bars_skips_official_locked_sources() -> None:
     from scheduled_tasks.db import upsert_etf_daily_bars
 
@@ -276,6 +320,9 @@ def test_upsert_etf_daily_bars_skips_official_locked_sources() -> None:
     sql = cur.executemany.call_args.args[0]
     assert "on conflict (etf_code, trade_date) do update" in sql
     assert "not in ('sse', 'szse')" in sql
+    assert "coalesce(excluded.volume, 0) = 0" in sql
+    assert "excluded.open = excluded.high" in sql
+    assert "coalesce(etf_daily.volume, 0) > 0" in sql
     assert "hfq" not in sql
 
 
