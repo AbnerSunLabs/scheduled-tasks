@@ -150,10 +150,37 @@ def test_xian_land_parsers_and_district_classification():
 
 def test_community_seed_count_and_integrity():
     rows = load_seed_community_deals()
-    assert len(rows) == 113
+    assert len(rows) == 135
     names = {r.community_name for r in rows}
     assert names == {"中海学仕里", "保利天汇", "保利云谷天汇", "天谷时代", "中国铁建西派樘樾"}
     assert all(r.area_sqm > 0 and r.total_price_wan > 0 and r.unit_price_yuan > 0 for r in rows)
+
+    by_name: dict[str, int] = {}
+    for row in rows:
+        by_name[row.community_name] = by_name.get(row.community_name, 0) + 1
+    assert by_name == {
+        "天谷时代": 28,
+        "中海学仕里": 66,
+        "保利天汇": 26,
+        "保利云谷天汇": 11,
+        "中国铁建西派樘樾": 4,
+    }
+
+    unique_keys = {
+        (r.source, r.community_name, r.deal_date, r.area_sqm, r.total_price_wan, r.layout)
+        for r in rows
+    }
+    assert len(unique_keys) == len(rows)
+
+    tiangu_quarters = {
+        f"{r.deal_date.year}-Q{(r.deal_date.month - 1) // 3 + 1}"
+        for r in rows
+        if r.community_name == "天谷时代"
+    }
+    assert tiangu_quarters == {
+        "2025-Q1", "2025-Q2", "2025-Q3", "2025-Q4",
+        "2026-Q1", "2026-Q2", "2026-Q3", "2026-Q4",
+    }
 
 
 def test_validate_official_url_blocks_ssrf_and_userinfo():

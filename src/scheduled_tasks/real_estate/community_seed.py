@@ -1,4 +1,4 @@
-"""重点小区二手房成交初始种子数据（来自个人提供的 5 张西安房小团截图，共 113 条）。"""
+"""重点小区二手房成交初始种子数据（来自个人提供的 5 张西安房小团截图，共 135 条）。"""
 
 from __future__ import annotations
 
@@ -28,6 +28,28 @@ RAW_COMMUNITY_DEALS: tuple[dict, ...] = (
     {"name": "天谷时代", "date": "2026-10-08", "area": 133, "total": 232, "note": "3室2厅", "unitWan": 1.74, "discount": 37.2},
     {"name": "天谷时代", "date": "2026-10-01", "area": 118, "total": 203, "note": "3室2厅", "unitWan": 1.72, "discount": 16.5},
     {"name": "天谷时代", "date": "2026-09-27", "area": 116, "total": 194, "note": "3室2厅", "unitWan": 1.66, "discount": 11},
+    {"name": "天谷时代", "date": "2026-09-25", "area": 116, "total": 201, "note": "3室2厅", "unitWan": 1.72, "discount": 17},
+    {"name": "天谷时代", "date": "2026-09-16", "area": 116, "total": 207, "note": "3室2厅", "unitWan": 1.77, "discount": 21},
+    {"name": "天谷时代", "date": "2026-09-13", "area": 128, "total": 228, "note": "3室2厅", "unitWan": 1.77, "discount": 40},
+    {"name": "天谷时代", "date": "2026-08-23", "area": 135, "total": 229, "note": "3室2厅", "unitWan": 1.7, "discount": 16},
+    {"name": "天谷时代", "date": "2026-08-10", "area": 117, "total": 216, "note": "3室2厅", "unitWan": 1.84, "discount": 18},
+    {"name": "天谷时代", "date": "2026-07-25", "area": 134, "total": 260, "note": "3室2厅", "unitWan": 1.94, "discount": 38.5},
+    {"name": "天谷时代", "date": "2026-07-20", "area": 117, "total": 199, "note": "3室2厅", "unitWan": 1.7, "discount": 36},
+    {"name": "天谷时代", "date": "2026-06-30", "area": 133, "total": 230, "note": "3室2厅", "unitWan": 1.72, "discount": 49.5},
+    {"name": "天谷时代", "date": "2026-06-01", "area": 128, "total": 245, "note": "3室2厅", "unitWan": 1.91, "discount": 8.4},
+    {"name": "天谷时代", "date": "2026-03-03", "area": 128, "total": 243, "note": "3室2厅", "unitWan": 1.89, "discount": 26},
+    {"name": "天谷时代", "date": "2026-03-01", "area": 116, "total": 210, "note": "3室2厅", "unitWan": 1.8, "discount": 29},
+    {"name": "天谷时代", "date": "2025-12-30", "area": 116, "total": 225, "note": "3室2厅", "unitWan": 1.92, "discount": 14.5},
+    {"name": "天谷时代", "date": "2025-12-28", "area": 128, "total": 242, "note": "3室2厅", "unitWan": 1.88, "discount": 38},
+    {"name": "天谷时代", "date": "2025-12-27", "area": 116, "total": 209, "note": "3室2厅", "unitWan": 1.79, "discount": 20.5},
+    {"name": "天谷时代", "date": "2025-11-16", "area": 134, "total": 241, "note": "3室2厅", "unitWan": 1.79, "discount": 29},
+    {"name": "天谷时代", "date": "2025-10-12", "area": 117, "total": 224, "note": "3室2厅", "unitWan": 1.91, "discount": 15},
+    {"name": "天谷时代", "date": "2025-09-10", "area": 116, "total": 204, "note": "3室1厅", "unitWan": 1.75, "discount": 11.1},
+    {"name": "天谷时代", "date": "2025-09-03", "area": 117, "total": 220, "note": "3室2厅", "unitWan": 1.88, "discount": 16},
+    {"name": "天谷时代", "date": "2025-08-26", "area": 117, "total": 237, "note": "3室2厅", "unitWan": 2.02, "discount": 8},
+    {"name": "天谷时代", "date": "2025-07-30", "area": 133, "total": 272, "note": "3室1厅", "unitWan": 2.04, "discount": 17.5},
+    {"name": "天谷时代", "date": "2025-06-25", "area": 116, "total": 242, "note": "3室2厅", "unitWan": 2.07, "discount": 7},
+    {"name": "天谷时代", "date": "2025-02-08", "area": 116, "total": 291, "note": "3室2厅", "unitWan": 2.49, "discount": 21.2},
     {"name": "中海学仕里", "date": "2026-11-15", "area": 115, "total": 251, "note": "3室2厅", "unitWan": 2.19, "discount": 23.1},
     {"name": "中海学仕里", "date": "2026-11-10", "area": 130, "total": 286, "note": "3室1厅", "unitWan": 2.2, "discount": 25.5},
     {"name": "中海学仕里", "date": "2026-10-28", "area": 143, "total": 322, "note": "4室2厅", "unitWan": 2.25, "discount": 27.2},
@@ -139,7 +161,7 @@ RAW_COMMUNITY_DEALS: tuple[dict, ...] = (
 
 
 def load_seed_community_deals() -> list[CommunityDealRow]:
-    """返回经过类型转换的 113 条初始小区成交记录。"""
+    """返回经过类型转换的 135 条初始小区成交记录。"""
     rows: list[CommunityDealRow] = []
     for item in RAW_COMMUNITY_DEALS:
         dt_str = str(item["date"])

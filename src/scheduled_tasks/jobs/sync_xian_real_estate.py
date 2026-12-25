@@ -98,7 +98,7 @@ def run_sync(*, database_url: str, mode: str = "incremental", seed_community: bo
             failures.append({"code": "xian_land", "error": str(exc)})
             logger.exception("xian_land failed")
 
-        # 5. 可选：幂等导入 113 条小区成交种子数据
+        # 5. 可选：幂等导入 135 条小区成交种子数据
         if seed_community:
             try:
                 seed_rows = load_seed_community_deals()
@@ -119,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description="同步西安楼市官方数据到 Supabase")
     parser.add_argument("--mode", choices=("incremental", "full"), default="incremental")
-    parser.add_argument("--seed-community", action="store_true", help="同时幂等导入 113 条小区成交种子数据")
+    parser.add_argument("--seed-community", action="store_true", help="同时幂等导入 135 条小区成交种子数据")
     parser.add_argument("--session-date", default=os.environ.get("SESSION_DATE", ""))
     args = parser.parse_args(argv)
 
