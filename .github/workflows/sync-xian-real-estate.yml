@@ -54,3 +54,84 @@ jobs:
           SYNC_MODE: ${{ inputs.mode || 'incremental' }}
           SESSION_DATE: ${{ inputs.session_date }}
         run: python -m scheduled_tasks.jobs.sync_xian_real_estate --mode "$SYNC_MODE"
+
+      - name: Upload summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sync-xian-real-estate-summary
+          path: artifacts/sync_xian_real_estate_summary.json
+          if-no-files-found: warn
+
+  notify-bark:
+    needs: sync-xian-real-estate
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download summary artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: sync-xian-real-estate-summary
+          path: artifacts
+
+      - name: Push Bark notification
+        env:
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          JOB_RESULT: ${{ needs.sync-xian-real-estate.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import urllib.request
+          from pathlib import Path
+
+          bark_key = os.environ.get("BARK_KEY", "")
+          if not bark_key:
+              print("::warning::BARK_KEY not configured; skip Bark notify")
+              raise SystemExit(0)
+
+          run_url = os.environ.get("RUN_URL", "")
+          job_result = os.environ.get("JOB_RESULT", "")
+          summary_path = Path("artifacts/sync_xian_real_estate_summary.json")
+
+          if summary_path.is_file():
+              d = json.loads(summary_path.read_text(encoding="utf-8"))
+              status = str(d.get("status", ""))
+              ok = len(d.get("success_sources") or [])
+              fail_sources = d.get("failure_sources") or []
+              title = (
+                  f"西安楼市同步未完成（{len(fail_sources)} 源失败）"
+                  if status == "partial" and fail_sources
+                  else "西安楼市同步失败"
+              )
+              failed_str = ",".join(fail_sources) or "-"
+              body = (
+                  f"job=sync_xian_real_estate mode={d.get('mode', '')} status={status} "
+                  f"success={ok} fail={len(fail_sources)} failed={failed_str}\n"
+                  f"{run_url}"
+              )
+          else:
+              title = "西安楼市同步失败"
+              body = (
+                  f"job=sync_xian_real_estate result={job_result} summary missing\n"
+                  f"{run_url}"
+              )
+
+          payload = {
+              "device_key": bark_key,
+              "title": title,
+              "body": body,
+              "group": "scheduled-tasks",
+          }
+          req = urllib.request.Request(
+              "https://api.day.app/push",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              print(resp.read().decode("utf-8", errors="replace"))
+          PY

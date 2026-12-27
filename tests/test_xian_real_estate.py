@@ -200,3 +200,37 @@ def test_parsers_survive_malformed_html_and_huge_rowspan():
     huge_span = '<table><tr><td rowspan="999999" colspan="999999">x</td></tr></table>'
     assert parse_announcement_html(huge_span, "2026-01-01") == []
 
+
+def test_run_sync_writes_summary_json_on_partial_failure(tmp_path, monkeypatch):
+    import json
+    from unittest.mock import MagicMock
+
+    from scheduled_tasks.jobs import sync_xian_real_estate as job
+
+    summary_file = tmp_path / "sync_xian_real_estate_summary.json"
+    monkeypatch.setattr(job, "SUMMARY_PATH", summary_file)
+    conn = MagicMock()
+    cm = MagicMock()
+    cm.__enter__.return_value = conn
+    cm.__exit__.return_value = False
+    monkeypatch.setattr(job.db, "connect", lambda _url: cm)
+    monkeypatch.setattr(job.db, "create_sync_run", lambda *_a, **_k: 99)
+    monkeypatch.setattr(job.db, "finish_sync_run", lambda *_a, **_k: None)
+    monkeypatch.setattr(job, "fetch_nbs_70city_history", lambda **_k: [])
+    monkeypatch.setattr(job, "upsert_nbs_70city", lambda *_a: 3)
+    monkeypatch.setattr(
+        job, "fetch_xian_zjj_history", lambda **_k: (_ for _ in ()).throw(RuntimeError("zjj down"))
+    )
+    monkeypatch.setattr(job, "fetch_lpr_history", lambda **_k: [])
+    monkeypatch.setattr(job, "upsert_lpr_monthly", lambda *_a: 2)
+    monkeypatch.setattr(job, "fetch_xian_land_deals", lambda **_k: [])
+    monkeypatch.setattr(job, "upsert_xian_land_deals", lambda *_a: 1)
+
+    rc = job.run_sync(database_url="postgresql://x", mode="incremental", session_date="2026-12-27")
+    assert rc == 1
+    data = json.loads(summary_file.read_text(encoding="utf-8"))
+    assert data["status"] == "partial"
+    assert data["run_id"] == 99
+    assert data["success_sources"] == ["nbs_70city", "lpr", "xian_land"]
+    assert data["failure_sources"] == ["xian_zjj"]
+

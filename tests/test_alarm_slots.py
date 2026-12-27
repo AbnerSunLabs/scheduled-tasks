@@ -365,3 +365,16 @@ def test_the_parser_ignores_comments_and_reads_equivalent_spellings() -> None:
         ("cancel", ("x-0800",)),
         ("schedule", ("x-0940", "40 1 * * 1-5", "f")),
     ]
+
+
+def test_every_sync_workflow_has_failure_bark_notification() -> None:
+    """全部 7 个定时工作流失败时都必须走 Bark 推送。"""
+    workflows_dir = Path(__file__).parent.parent / ".github/workflows"
+    workflows = sorted(workflows_dir.glob("sync-*.yml"))
+    assert len(workflows) == 7
+    for wf in workflows:
+        text = wf.read_text(encoding="utf-8")
+        assert "notify-bark:" in text, f"{wf.name} 缺少 notify-bark"
+        assert "if: failure()" in text, f"{wf.name} 的 notify-bark 未限定 if: failure()"
+        assert "BARK_KEY" in text, f"{wf.name} 未读取 BARK_KEY"
+        assert "https://api.day.app/push" in text, f"{wf.name} 未调用 Bark 推送接口"
