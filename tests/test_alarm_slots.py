@@ -33,11 +33,9 @@ ALLOWED_SLOTS = {
     ("11:00", "0"),
 }
 
-# 线上应该有的全部闹钟：闹钟名 → (库里的 cron, 调用的函数)
+# 线上应该有的全部闹钟（6 个核心任务 / 18 档）：闹钟名 → (库里的 cron, 调用的函数)
 DEPLOYED_ALARMS = {
-    # 09:40 / 10:40：补前一交易日
-    "dispatch-etf-kline-0940": ("40 1 * * 1-5", "dispatch_etf_kline_morning"),
-    "dispatch-etf-kline-1040": ("40 2 * * 1-5", "dispatch_etf_kline_morning"),
+    # 09:40 / 10:40：指数前十大持仓（补前一交易日官网定稿）
     "dispatch-index-top-holdings-0940": (
         "40 1 * * 1-5",
         "dispatch_index_top_holdings_morning",
@@ -54,24 +52,10 @@ DEPLOYED_ALARMS = {
     "dispatch-index-valuation-2115": ("15 13 * * 1-5", "dispatch_index_valuation"),
     "dispatch-etf-kline-1915": ("15 11 * * 1-5", "dispatch_etf_kline_evening"),
     "dispatch-etf-kline-2015": ("15 12 * * 1-5", "dispatch_etf_kline_evening"),
-    # 19:30 / 20:30 / 21:30：指数收盘、前十大持仓；20:30、21:30 另有官网双源校验
+    # 19:30 / 20:30 / 21:30：指数收盘
     "dispatch-index-levels-1930": ("30 11 * * 1-5", "dispatch_index_level_sync"),
     "dispatch-index-levels-2030": ("30 12 * * 1-5", "dispatch_index_level_sync"),
     "dispatch-index-levels-2130": ("30 13 * * 1-5", "dispatch_index_level_sync"),
-    "dispatch-index-top-holdings-1930": (
-        "30 11 * * 1-5",
-        "dispatch_index_top_holdings_evening",
-    ),
-    "dispatch-index-top-holdings-2030": (
-        "30 12 * * 1-5",
-        "dispatch_index_top_holdings_evening",
-    ),
-    "dispatch-index-top-holdings-2130": (
-        "30 13 * * 1-5",
-        "dispatch_index_top_holdings_evening",
-    ),
-    "dispatch-official-cross-check-2030": ("30 12 * * 1-5", "dispatch_official_cross_check"),
-    "dispatch-official-cross-check-2130": ("30 13 * * 1-5", "dispatch_official_cross_check"),
     # 21:30 / 22:30 / 23:30：场外基金单位净值（4 只联接基金当晚披露较晚）
     "dispatch-fund-nav-2130": ("30 13 * * 1-5", "dispatch_fund_nav_sync"),
     "dispatch-fund-nav-2230": ("30 14 * * 1-5", "dispatch_fund_nav_sync"),
@@ -86,11 +70,6 @@ DEPLOYED_ALARMS = {
 # 这两个任务都写沪深300当天的收盘，后写的覆盖先写的。两个任务错开一刻钟，
 # 通常是估值先写、指数收盘后写；落到同一档就一定变成看谁先跑完
 WRITERS_OF_THE_SAME_CLOSE = {"dispatch_index_valuation", "dispatch_index_level_sync"}
-
-# 官网双源校验遇到「库里缺当天的行」只计数、照样算成功。所以 ETF 当日日 K 的每一次尝试之后，
-# 当晚都必须再有一次校验（至少隔一刻钟）；否则后写进来的日线当天没人比对，校验还报了成功
-ETF_DAILY_WRITERS = {"dispatch_etf_kline_evening"}
-FOLLOWS_ETF_DAILY = "dispatch_official_cross_check"
 
 # 尚未在线上登记的欠账脚本（现已清零，不允许新增未上线欠账）
 NOT_DEPLOYED_YET: dict[str, dict[str, tuple[str, str]]] = {}
@@ -253,36 +232,6 @@ def test_the_two_writers_of_the_same_close_never_share_a_slot() -> None:
         for cron, functions in by_slot.items():
             assert not WRITERS_OF_THE_SAME_CLOSE <= functions, (
                 f"{cron} 这一档估值和指数收盘会互相覆盖收盘"
-            )
-
-
-def test_etf_daily_attempts_and_cross_checks_keep_a_quarter_apart() -> None:
-    for alarms in (deployed_alarms(), DEPLOYED_ALARMS):
-        checks = sorted(
-            shanghai_minutes(cron)
-            for _name, (cron, function) in alarms.items()
-            if function == FOLLOWS_ETF_DAILY
-        )
-        attempts = sorted(
-            shanghai_minutes(cron)
-            for _name, (cron, function) in alarms.items()
-            if function in ETF_DAILY_WRITERS
-        )
-        assert checks, "没有官网双源校验的闹钟"
-        assert attempts, "没有 ETF 当日日 K 的闹钟"
-        for attempt in attempts:
-            # 每一次尝试之后当晚还得有一次校验，而且至少隔一刻钟
-            assert any(check >= attempt + 15 for check in checks), (
-                f"{clock(attempt)} 的 ETF 尝试之后就不再有官网双源校验，"
-                "这一次写进来的日线当天没人比对"
-            )
-        for check in checks:
-            # 校验离它前面最近的一次尝试至少一刻钟。挨得太近它会抢在写入之前，库里缺行也照样算成功，
-            # 而「当天成功过就不再叫」会让后面的校验也不跑了
-            before = [attempt for attempt in attempts if attempt <= check]
-            assert not before or check - max(before) >= 15, (
-                f"{clock(check)} 的官网双源校验离 {clock(max(before))} 的 ETF 尝试不到一刻钟，"
-                "可能抢在写入之前就报了成功"
             )
 
 
