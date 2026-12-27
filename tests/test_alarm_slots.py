@@ -26,6 +26,9 @@ ALLOWED_SLOTS = {
     ("20:30", "1-5"),
     ("21:15", "1-5"),
     ("21:30", "1-5"),
+    # 场外基金单位净值晚间披露较晚（常到 22:00 后出齐），21:30 起顺延两档重试
+    ("22:30", "1-5"),
+    ("23:30", "1-5"),
     ("10:00", "0"),
     ("11:00", "0"),
 }
@@ -69,6 +72,10 @@ DEPLOYED_ALARMS = {
     ),
     "dispatch-official-cross-check-2030": ("30 12 * * 1-5", "dispatch_official_cross_check"),
     "dispatch-official-cross-check-2130": ("30 13 * * 1-5", "dispatch_official_cross_check"),
+    # 21:30 / 22:30 / 23:30：场外基金单位净值（4 只联接基金当晚披露较晚）
+    "dispatch-fund-nav-2130": ("30 13 * * 1-5", "dispatch_fund_nav_sync"),
+    "dispatch-fund-nav-2230": ("30 14 * * 1-5", "dispatch_fund_nav_sync"),
+    "dispatch-fund-nav-2330": ("30 15 * * 1-5", "dispatch_fund_nav_sync"),
     # 周日：复权巡检与西安楼市数据同步
     "dispatch-etf-adj-1000": ("0 2 * * 0", "dispatch_etf_adj_check"),
     "dispatch-etf-adj-1100": ("0 3 * * 0", "dispatch_etf_adj_check"),
@@ -85,16 +92,8 @@ WRITERS_OF_THE_SAME_CLOSE = {"dispatch_index_valuation", "dispatch_index_level_s
 ETF_DAILY_WRITERS = {"dispatch_etf_kline_evening"}
 FOLLOWS_ETF_DAILY = "dispatch_official_cross_check"
 
-# 还没在线上登记的那份脚本，和它登记的闹钟：场外基金净值。表没建、任务没跑过，
-# 闹钟还停在原来的 21:30 / 22:30 / 23:30，上线时再并进统一的时点。
-# 这是欠账：名字、表达式、调用的函数都钉在这里，只许减少，不许再加别的
-NOT_DEPLOYED_YET = {
-    "20261108_fund_nav_daily.sql": {
-        "dispatch-fund-nav-2130": ("30 13 * * 1-5", "dispatch_fund_nav_sync"),
-        "dispatch-fund-nav-2230": ("30 14 * * 1-5", "dispatch_fund_nav_sync"),
-        "dispatch-fund-nav-2330": ("30 15 * * 1-5", "dispatch_fund_nav_sync"),
-    }
-}
+# 尚未在线上登记的欠账脚本（现已清零，不允许新增未上线欠账）
+NOT_DEPLOYED_YET: dict[str, dict[str, tuple[str, str]]] = {}
 
 # 登记闹钟的唯一写法：cron.schedule('名字', 'cron', $$select private.函数()$$)。
 # 候选放宽到「函数名和括号之间有空白」「schedule_in_database」「不分大小写」：
@@ -288,10 +287,7 @@ def test_etf_daily_attempts_and_cross_checks_keep_a_quarter_apart() -> None:
 
 
 def test_the_undeployed_script_registers_exactly_its_known_debt() -> None:
-    ((filename, debt),) = NOT_DEPLOYED_YET.items()
-
-    # 欠账只许减少：这份脚本里的名字、表达式、函数动了，这里就得跟着改
-    assert registered_by(filename) == debt
+    assert NOT_DEPLOYED_YET == {}
 
 
 def test_the_parser_refuses_writings_it_cannot_read() -> None:
