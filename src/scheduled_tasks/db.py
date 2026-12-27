@@ -353,6 +353,27 @@ def existing_trade_dates(
         return {row["trade_date"] for row in cur.fetchall()}
 
 
+def fetch_etf_trade_dates_in_range(
+    conn: Connection[dict[str, Any]],
+    etf_code: str,
+    start: date,
+    end: date,
+) -> set[date]:
+    """查询库内指定交易日区间 [start, end] 已有的全部日期（防远端截断用）。"""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select trade_date
+            from public.etf_daily
+            where etf_code = %s
+              and trade_date >= %s
+              and trade_date <= %s
+            """,
+            (etf_code, start, end),
+        )
+        return {row["trade_date"] for row in cur.fetchall()}
+
+
 def upsert_etf_daily_bars(
     conn: Connection[dict[str, Any]],
     rows: Iterable[dict[str, Any]],

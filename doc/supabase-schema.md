@@ -5,7 +5,7 @@
 - **指数相关表 / 视图**：基线 DDL 见 `src/scheduled_tasks/models/schema.sql`。旧表 **`index_daily_prices` 已删除**（`migrations/20260718_drop_index_daily_prices.sql`）。红色火箭 job 可刷新 `index_valuation`（当日/5y/10y PE）、`index_daily_metrics`（PE/PB 日序列）与 `index_industry_weights`。
 - **Live 相对本仓库 schema 的增量**（以 Studio / `information_schema` 为准；**本仓库尚未完全收录**）：
   - `indices` 增列：`valuation_status` / `valuation_status_reason` / `valuation_source` / `valuation_checked_at`（远程 migration 名 `index_valuation_status`）。
-- **ETF 相关表**：定义见 `schema.sql`；`etf_daily` 价格由 `sync_etf_kline_yfinance` 主写，`etf_pool` 只读；红色火箭可对缺失日 INSERT（`price_source='hongsehuojian'`），不覆盖已有行情行。
+- **ETF 相关表**：定义见 `schema.sql`；`etf_daily` 价格由 `sync_etf_kline_hongsehuojian`（红色火箭）主写，`etf_pool` 只读；`sync_hongsehuojian_fill_validate` 仍可按需对单只缺失日补缺（不覆盖已有行情行）。
 - **汇率**：`fx_rates` **已下线**（job 已移除；`migrations/20260721_drop_fx_rates.sql`）。历史 run 可能仍出现 `sync_fx_rates_frankfurter`。
 - **驾驶舱用户账本 12 表已下线**（`migrations/20260820_drop_cockpit_ledger.sql`）。历史 DDL 仍在 `20260710_cockpit_ledger_and_fx_rates.sql`（该文件仍提供 `cockpit_apply_*` 与共享行情 RLS）；跑完 20260710 后必须再跑 drop。不删 `family_*` / `insurance_policies` / `grid_strategies`。
 - **网格计算器保存表 `grid_strategies`**：DDL + RLS 见 `migrations/20260807_grid_strategies.sql`；保存命名配置与成功结果快照，**不是**已下线的 `grid_plans` 交易执行账本；**业务行由 `stock-charts` UI 写入**，本仓库不写业务数据。
@@ -302,7 +302,7 @@ erDiagram
 | 列名            | 类型          | 约束                      | 说明                                                                      |
 | --------------- | ------------- | ------------------------- | ------------------------------------------------------------------------- |
 | `id`            | `bigserial`   | **PK**                    | 自增主键                                                                  |
-| `job_name`      | `text`        | NOT NULL                  | 如 `sync_etf_kline_yfinance`；历史 run 可能仍为 `sync_etf_kline_baostock` |
+| `job_name`      | `text`        | NOT NULL                  | 如 `sync_etf_kline_hongsehuojian`；历史 run 可能仍为 `sync_etf_kline_yfinance` / `sync_etf_kline_baostock` |
 | `status`        | `text`        | NOT NULL                  | `running` / `success` / `partial` / `failed`                              |
 | `started_at`    | `timestamptz` | NOT NULL, DEFAULT `now()` | 开始时间                                                                  |
 | `finished_at`   | `timestamptz` | 可空                      | 结束时间                                                                  |
@@ -352,9 +352,8 @@ erDiagram
 | `trade_date`                                      | `date`          | **PK**                    | 交易日                                                                                                                                                                                                                         |
 | `open/high/low/close`                             | `numeric`       | close NOT NULL            | **不复权** OHLC                                                                                                                                                                                                                |
 | `volume`                                          | `numeric`       | 可空                      | 成交量（**手**）                                                                                                                                                                                                               |
-| `open_qfq` / `high_qfq` / `low_qfq` / `close_qfq` | `numeric(18,4)` | 可空                      | 前复权 OHLC                                                                                                                                                                                                                    |
-| `open_hfq` / `high_hfq` / `low_hfq` / `close_hfq` | `numeric(18,4)` | 可空                      | 后复权 OHLC                                                                                                                                                                                                                    |
-| `price_source`                                    | `text`          | 可空                      | 不复权 OHLC/volume 来源：`yfinance`（主写）/ `hongsehuojian`（红色火箭补缺 INSERT）/ `sse`（上交所官网纠偏）/ `adj_gap_fill`（历史缺复权回填）；`sse`/`szse` 时主写 UPSERT 不覆盖该行 OHLC；`adj_check` 仍可刷复权列、不改本列 |
+| `open_qfq` / `high_qfq` / `low_qfq` / `close_qfq` | `numeric(18,4)` | 可空                      | 前复权 OHLC（原后复权 `*_hfq` 列已由 `20261214_drop_etf_daily_hfq_columns.sql` 删除）                                                                                                                                           |
+| `price_source`                                    | `text`          | 可空                      | 不复权 OHLC/volume 来源：`hongsehuojian`（红色火箭主写）/ `sse`（上交所官网纠偏）/ `szse`（深交所官网纠偏）/ `adj_gap_fill`（历史缺复权回填；历史行可能仍留 `yfinance`）；`sse`/`szse` 时主写 UPSERT 不覆盖该行 OHLC；`adj_check` 仍可刷复权列、不改本列 |
 | `updated_at`                                      | `timestamptz`   | NOT NULL, DEFAULT `now()` | **价格侧**新鲜度                                                                                                                                                                                                               |
 
 > 已删除闲置列（job 从不写）：`nav` / `premium_rate` / `fund_size` / `listing_days` / `bid_price` / `ask_price`（`20260722_drop_etf_daily_idle_columns.sql`）。成交额列删除见 `20260717_drop_etf_daily_amount_columns.sql`。
@@ -406,10 +405,10 @@ erDiagram
 etf_pool（只读，全表）
     │
     ▼
-yfinance（Yahoo；海外 runner 可用）
+红色火箭（hongsehuojian；海外 runner 可用）
     │
-    ├─ full / incremental → etf_daily（三种价 + price_source=yfinance；跳过已 sse/szse 行）
-    ├─ adj_check          → etf_daily（仅 UPDATE *_qfq/*_hfq；含官网纠偏行，不改 OHLC/price_source）
+    ├─ full / incremental → etf_daily（不复权 + 前复权 + price_source=hongsehuojian；跳过已 sse/szse 行）
+    ├─ adj_check          → etf_daily（仅 UPDATE *_qfq；含官网纠偏行，不改 OHLC/price_source）
     └─ sync_runs + artifacts/sync_etf_kline_summary.json → Bark
 
 红色火箭（见 hongsehuojian-fill-validate.md）
@@ -428,7 +427,7 @@ yfinance（Yahoo；海外 runner 可用）
 
 同步入口：
 
-- 价格：`python -m scheduled_tasks.jobs.sync_etf_kline_yfinance`（workflow：`同步 ETF 日 K 到 Supabase`）
+- 价格：`python -m scheduled_tasks.jobs.sync_etf_kline_hongsehuojian`（workflow：`同步 ETF 日 K 到 Supabase`）
 - 红色火箭 / 指数估值：`python -m scheduled_tasks.jobs.sync_hongsehuojian_fill_validate`（workflow：`同步指数估值到 Supabase`；写 `index_valuation` + `index_daily_metrics`）
 - 官网校验：`python -m scheduled_tasks.jobs.sync_official_cross_check`（见 [official-cross-check.md](./official-cross-check.md)）
 
@@ -551,8 +550,9 @@ psql "$DATABASE_URL" -f src/scheduled_tasks/models/migrations/20260820_drop_cock
 select id, job_name, status, started_at, finished_at, success_count, failure_count, meta
 from sync_runs
 where job_name in (
-  'sync_etf_kline_yfinance',
-  'sync_etf_kline_baostock',  -- 重命名前的历史 run
+  'sync_etf_kline_hongsehuojian',
+  'sync_etf_kline_yfinance',  -- 切换红色火箭前的历史 run
+  'sync_etf_kline_baostock',  -- 更早的历史 run
   'sync_fx_rates_frankfurter',  -- 已下线，仅历史留痕
   'sync_hongsehuojian_fill_validate'
 )

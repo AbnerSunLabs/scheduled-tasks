@@ -121,8 +121,9 @@ Required Secrets:
 select id, job_name, status, started_at, finished_at, success_count, failure_count, meta
 from sync_runs
 where job_name in (
-  'sync_etf_kline_yfinance',
-  'sync_etf_kline_baostock',  -- 重命名前的历史 run
+  'sync_etf_kline_hongsehuojian',
+  'sync_etf_kline_yfinance',  -- 切换红色火箭前的历史 run
+  'sync_etf_kline_baostock',  -- 更早的历史 run
   'sync_fx_rates_frankfurter',
   'sync_hongsehuojian_fill_validate',
   'sync_official_cross_check'
@@ -147,10 +148,32 @@ limit 10;
 ```
 
 ```sql
--- yfinance full/incremental 后：价格侧应接近全历史；price_source 多为 yfinance；复权列非空
+-- 红色火箭 full + adj_check --force 后：检查来源分布、前复权四列非空及日期覆盖
+select
+  price_source,
+  count(*) as rows,
+  count(*) filter (
+    where open_qfq is null or high_qfq is null or low_qfq is null or close_qfq is null
+  ) as missing_qfq_rows,
   min(trade_date) as first_date,
   max(trade_date) as last_date
-from etf_daily;
+from etf_daily
+group by price_source
+order by price_source;
+
+-- 异常前复权日跳变巡检（含负基数与零基数，期望 0 行）
+with t as (
+  select etf_code, trade_date, close_qfq,
+         lag(close_qfq) over (partition by etf_code order by trade_date) as prev_qfq
+  from etf_daily
+)
+select etf_code, trade_date, prev_qfq, close_qfq
+from t
+where prev_qfq is not null
+  and (
+    (prev_qfq = 0 and close_qfq <> 0)
+    or (prev_qfq <> 0 and abs((close_qfq - prev_qfq) / abs(prev_qfq)) > 0.25)
+  );
 ```
 
 ```sql

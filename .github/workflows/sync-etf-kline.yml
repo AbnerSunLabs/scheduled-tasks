@@ -130,7 +130,7 @@ jobs:
           if [ "${INPUT_FORCE:-false}" = "true" ]; then
             args+=(--force)
           fi
-          python -m scheduled_tasks.jobs.sync_etf_kline_yfinance "${args[@]}"
+          python -m scheduled_tasks.jobs.sync_etf_kline_hongsehuojian "${args[@]}"
 
       - name: Upload summary artifact
         if: always() && steps.gate.outputs.should_run == 'true'
@@ -201,7 +201,7 @@ jobs:
               needs_full = ",".join(d.get("needs_full_codes") or []) or "-"
               adj_gap = ",".join(d.get("adj_gap_codes") or []) or "-"
               body = (
-                  f"{cal_warn}job=sync_etf_kline_yfinance "
+                  f"{cal_warn}job=sync_etf_kline_hongsehuojian "
                   f"mode={d.get('mode', '')} status={status} "
                   f"success={d.get('success_count', 0)} fail={d.get('failure_count', 0)} "
                   f"pool={d.get('pool_size', 0)} max_date={d.get('max_trade_date') or '-'} "
@@ -212,7 +212,7 @@ jobs:
           else:
               title = "ETF日K同步失败"
               body = (
-                  f"{cal_warn}job=sync_etf_kline_yfinance result={job_result} summary missing\n"
+                  f"{cal_warn}job=sync_etf_kline_hongsehuojian result={job_result} summary missing\n"
                   f"{run_url}"
               )
 

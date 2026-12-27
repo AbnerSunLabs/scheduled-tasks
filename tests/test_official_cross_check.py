@@ -8,8 +8,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from scheduled_tasks.etf.csindex_client import fetch_index_daily_bars, to_csindex_code
+from scheduled_tasks.etf.hongsehuojian_client import DEFAULT_HISTORY_START
 from scheduled_tasks.etf.sse_client import fetch_etf_daily_bars
-from scheduled_tasks.etf.yfinance_client import DEFAULT_HISTORY_START
 from scheduled_tasks.jobs.sync_official_cross_check import (
     FULL_ETF_MAX_BARS,
     SyncSummary,

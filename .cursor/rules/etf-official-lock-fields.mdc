@@ -6,7 +6,7 @@
 
 | 写路径                                           | 对 `sse`/`szse` 行                                            |
 | ------------------------------------------------ | ------------------------------------------------------------- |
-| `upsert_etf_daily_bars`（yfinance 主写）         | 跳过 UPDATE，不冲掉不复权 OHLC / `price_source`               |
+| `upsert_etf_daily_bars`（红色火箭主写）          | 跳过 UPDATE，不冲掉不复权 OHLC / `price_source`               |
 | `update_etf_adj_columns`（`adj_check` 复权巡检） | **允许**只刷 `*_qfq`；不改不复权价与 `price_source` |
 | `update_etf_daily_ohlc_official`                 | 可写不复权 OHLC，并标记 `price_source`                        |
 

@@ -159,6 +159,40 @@ def check_via_tencent(cal_date: date) -> bool | None:
     return None
 
 
+def expected_ashare_trading_days(
+    start: date,
+    end: date,
+    *,
+    off_days_by_year: dict[int, set[date]] | None = None,
+) -> set[date]:
+    """返回闭区间 [start, end] 内应有的 A 股交易日集合（严格模式用）。
+
+    仅信任可独立确定完整交易日历的 ``holiday-cn``（按年缓存）；
+    不使用行情序列（如腾讯 K 线）充当区间完备日历，避免端点齐全但内部缺日。
+    查询失败时直接抛 RuntimeError，由严格模式失败触发下一档重试。
+    """
+    if start > end:
+        return set()
+    cache = off_days_by_year if off_days_by_year is not None else {}
+    try:
+        out: set[date] = set()
+        cursor = start
+        while cursor <= end:
+            if cursor.weekday() < 5:
+                year_off = cache.get(cursor.year)
+                if year_off is None:
+                    year_off = fetch_holiday_cn_off_days(cursor.year)
+                    cache[cursor.year] = year_off
+                if is_trading_day_holiday_cn(cursor, off_days=year_off):
+                    out.add(cursor)
+            cursor += timedelta(days=1)
+        return out
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            f"cannot resolve expected A-share trading days for {start}..{end} via holiday-cn: {exc}"
+        ) from exc
+
+
 def check_ashare_trading_day(
     cal_date: date | None = None,
     *,

@@ -1,6 +1,6 @@
-"""Sync ETF daily bars from Yahoo Finance into Supabase PostgreSQL.
+"""Sync ETF daily bars from Hongsehuojian (红色火箭) into Supabase PostgreSQL.
 
-海外 GitHub Actions runner 可直接拉 Yahoo；ETF 价格主源为 yfinance。
+海外 GitHub Actions runner 可直接拉红色火箭；ETF 价格主源为 hongsehuojian。
 """
 
 from __future__ import annotations
@@ -24,22 +24,27 @@ from scheduled_tasks.db import (
     create_sync_run,
     existing_trade_dates,
     fetch_etf_pool,
+    fetch_etf_trade_dates_in_range,
     finish_sync_run,
     get_etf_anchor_qfq,
     get_etf_max_trade_date,
     update_etf_adj_columns,
     upsert_etf_daily_bars,
 )
-from scheduled_tasks.etf.yfinance_client import (
+from scheduled_tasks.etf.hongsehuojian_client import (
     DEFAULT_HISTORY_START,
+    PRICE_SOURCE,
+    HongsehuojianTruncationError,
     build_adj_only,
-    build_daily_bars,
     fetch_anchor_close_qfq,
-    fetch_kline_bundle,
+    fetch_etf_daily_bundle,
 )
-from scheduled_tasks.market.ashare_trading_day import SHANGHAI_TZ
+from scheduled_tasks.market.ashare_trading_day import (
+    SHANGHAI_TZ,
+    expected_ashare_trading_days,
+)
 
-JOB_NAME = "sync_etf_kline_yfinance"
+JOB_NAME = "sync_etf_kline_hongsehuojian"
 EXCLUDED_CODES = frozenset({"512660", "159992"})
 EXPECTED_POOL_SIZE = 20
 ETF_CODE_RE = re.compile(r"^\d{6}$")
@@ -48,9 +53,10 @@ DEFAULT_LOOKBACK_DAYS = 5
 DEFAULT_ADJ_EPSILON = 0.001
 # A 股 15:00 收盘后留 5 分钟缓冲，盘中绝不写入当天未定稿日 K
 ASHARE_CLOSE_FINALIZE = dt_time(15, 5)
-# Yahoo 对连续拉取较敏感；标的间稍作间隔降低限流概率
-INTER_SYMBOL_DELAY_SEC = 2.0
-PRICE_SOURCE = "yfinance"
+# 标的间稍作间隔降低红色火箭断连/限流概率
+INTER_SYMBOL_DELAY_SEC = 1.0
+# 增量单页拉取最大跨度（自然日）；超过则走全量翻页
+INCREMENTAL_SINGLE_PAGE_MAX_DAYS = 250
 
 
 def resolve_effective_end(
@@ -86,7 +92,7 @@ class SyncSummary:
     detect_failed_codes: list[str] = field(default_factory=list)
     needs_full_codes: list[str] = field(default_factory=list)
     backfill_codes: list[str] = field(default_factory=list)
-    # adj_check 时 Yahoo 多出、库内尚无主 K 的代码（仍刷已有日期复权，不整只失败）
+    # adj_check 时远端多出、库内尚无主 K 的代码（仍刷已有日期复权，不整只失败）
     adj_gap_codes: list[str] = field(default_factory=list)
     error_summary: list[dict[str, str]] = field(default_factory=list)
     codes: list[str] = field(default_factory=list)
@@ -215,6 +221,90 @@ def _compute_start(
     return start
 
 
+def _compute_max_bars(
+    *,
+    mode: str,
+    last_date: date | None,
+    start: date,
+    end: date,
+) -> int | None:
+    if mode == "full" or last_date is None:
+        return None
+    span_days = (end - start).days + 1
+    if span_days > INCREMENTAL_SINGLE_PAGE_MAX_DAYS:
+        return None
+    # 自然日跨度 + 10 缓冲，确保单页覆盖整个回看窗口
+    return max(15, span_days + 10)
+
+
+def _validate_complete_rows(etf_code: str, rows: list[dict[str, Any]]) -> None:
+    for row in rows:
+        td = row["trade_date"]
+        for col in ("open", "high", "low", "close", "open_qfq", "high_qfq", "low_qfq", "close_qfq"):
+            if row.get(col) is None:
+                raise RuntimeError(f"{etf_code} {td}: incomplete bar (missing {col})")
+
+
+def _guard_window_coverage(
+    etf_code: str,
+    remote_dates: set[date],
+    expected_db_dates: set[date],
+    *,
+    mode: str,
+) -> None:
+    """要求远端在目标窗口内覆盖库内已有全部交易日，防止静默截断覆盖。"""
+    missing = sorted(expected_db_dates - remote_dates)
+    if missing:
+        sample = ", ".join(d.isoformat() for d in missing[:5])
+        raise HongsehuojianTruncationError(
+            f"{etf_code}: {mode} missing {len(missing)} existing db dates "
+            f"(e.g. {sample}); possible hongsehuojian truncation"
+        )
+
+
+def _fetch_scoped_bundle_with_coverage_retry(
+    etf_code: str,
+    *,
+    start: date,
+    end: date,
+    max_bars: int | None,
+    expected_db_dates: set[date],
+    mode: str,
+    attempts: int = 2,
+) -> list[dict[str, Any]]:
+    """拉取目标窗口内日 K 并做库日期覆盖校验；仅对瞬时截断异常做有界重试。"""
+    last_error: HongsehuojianTruncationError | None = None
+    for attempt in range(attempts):
+        fetched = fetch_etf_daily_bundle(
+            etf_code,
+            end=end,
+            max_bars=max_bars,
+            require_qfq_complete=True,
+        )
+        rows = [r for r in fetched if start <= r["trade_date"] <= end]
+        if not rows:
+            raise RuntimeError(
+                f"{etf_code}: empty kline for range {start}→{end} (mode={mode}); "
+                "possible hongsehuojian outage or symbol mismatch"
+            )
+        _validate_complete_rows(etf_code, rows)
+        try:
+            _guard_window_coverage(
+                etf_code,
+                {r["trade_date"] for r in rows},
+                expected_db_dates,
+                mode=mode,
+            )
+            return rows
+        except HongsehuojianTruncationError as err:
+            last_error = err
+            if attempt + 1 >= attempts:
+                break
+            time.sleep(1.5 * (attempt + 1))
+    assert last_error is not None
+    raise last_error
+
+
 def _sync_full_or_incremental_one(
     conn: Any,
     etf_code: str,
@@ -225,6 +315,7 @@ def _sync_full_or_incremental_one(
     cli_end: date | None,
     summary: SyncSummary,
     require_end_date: bool = False,
+    off_days_cache: dict[int, set[date]] | None = None,
 ) -> int:
     last_date = get_etf_max_trade_date(conn, etf_code)
     if mode == "incremental" and last_date is None:
@@ -251,24 +342,29 @@ def _sync_full_or_incremental_one(
         print(f"[etf] {etf_code}: start {start} > end {end}, skip")
         return 0
 
-    print(f"[etf] {etf_code}: last={last_date} range={start}→{end} mode={mode}")
-    df = fetch_kline_bundle(etf_code, start, end)
-    rows = [r for r in build_daily_bars(df, etf_code) if r["trade_date"] <= end]
+    max_bars = _compute_max_bars(mode=mode, last_date=last_date, start=start, end=end)
+    expected_dates = fetch_etf_trade_dates_in_range(conn, etf_code, start, end)
+    # 发起远端 HTTP 请求前结束只读事务，避免连接长时间 idle in transaction
+    conn.commit()
 
-    # 有效区间内空结果视为拉取失败，避免写入 0 行却记 success
-    if not rows:
-        raise RuntimeError(
-            f"{etf_code}: empty kline for range {start}→{end} (mode={mode}); "
-            "possible yfinance outage or symbol mismatch"
+    if mode == "incremental" and require_end_date and last_date is not None and end > last_date:
+        # 严格增量：补齐上次入库日到目标日之间应有的 A 股交易日；
+        # 若 holiday-cn 日历不可确认，直接失败保留重试机会，绝不静默放行潜在漏日
+        gap_start = max(start, last_date + timedelta(days=1))
+        expected_new = expected_ashare_trading_days(
+            gap_start, end, off_days_by_year=off_days_cache
         )
+        expected_dates |= expected_new
 
-    if mode == "full":
-        span_days = (end - start).days + 1
-        if span_days >= 400 and len(rows) < 200:
-            raise RuntimeError(
-                f"{etf_code}: full range {start}→{end} only returned {len(rows)} bars "
-                f"(span_days={span_days}); possible data truncation"
-            )
+    print(f"[etf] {etf_code}: last={last_date} range={start}→{end} mode={mode} max_bars={max_bars}")
+    rows = _fetch_scoped_bundle_with_coverage_retry(
+        etf_code,
+        start=start,
+        end=end,
+        max_bars=max_bars,
+        expected_db_dates=expected_dates,
+        mode=mode,
+    )
 
     written = upsert_etf_daily_bars(conn, rows)
     max_d = max(r["trade_date"] for r in rows)
@@ -311,7 +407,8 @@ def _sync_adj_check_one(
         conn.commit()
         return action
 
-    if count_etf_rows(conn, etf_code) == 0:
+    db_count = count_etf_rows(conn, etf_code)
+    if db_count == 0:
         summary.needs_full_codes.append(etf_code)
         return _finish_read("needs_full")
 
@@ -321,6 +418,8 @@ def _sync_adj_check_one(
         return _finish_read("needs_full")
 
     anchor_date, local_qfq = anchor_info
+    # 结束只读事务后再发远端请求，避免连接长时间 idle in transaction
+    conn.commit()
     if not force:
         try:
             remote_qfq = fetch_anchor_close_qfq(etf_code, anchor_date)
@@ -340,8 +439,18 @@ def _sync_adj_check_one(
         summary.skipped_codes.append(etf_code)
         return _finish_read("skipped")
 
-    df = fetch_kline_bundle(etf_code, start, end)
-    rows = [r for r in build_adj_only(df, etf_code) if r["trade_date"] <= end]
+    expected_db_dates = fetch_etf_trade_dates_in_range(conn, etf_code, start, end)
+    conn.commit()
+
+    scoped = _fetch_scoped_bundle_with_coverage_retry(
+        etf_code,
+        start=start,
+        end=end,
+        max_bars=None,
+        expected_db_dates=expected_db_dates,
+        mode="adj_check",
+    )
+    rows = build_adj_only(scoped)
     if not rows:
         raise RuntimeError(
             f"{etf_code}: empty kline for adj_check range {start}→{end}"
@@ -353,7 +462,7 @@ def _sync_adj_check_one(
         summary.needs_full_codes.append(etf_code)
         return _finish_read("needs_full")
 
-    # Yahoo 多出的交易日只记提示，已有主 K 的日期照常刷复权
+    # 远端多出的交易日只记提示，已有主 K 的日期照常刷复权
     if len(existing) < len(dates):
         summary.adj_gap_codes.append(etf_code)
         print(
@@ -427,6 +536,7 @@ def run_sync(args: argparse.Namespace) -> int:
                 pending_codes = ()
                 print(f"[etf] {target} 日 K 已齐（{len(codes)} 只），跳过补跑")
 
+            off_days_cache: dict[int, set[date]] = {}
             for idx, etf_code in enumerate(pending_codes):
                 try:
                     print(f"[etf] syncing {etf_code} mode={args.mode}")
@@ -440,6 +550,7 @@ def run_sync(args: argparse.Namespace) -> int:
                             cli_end=args.end,
                             summary=summary,
                             require_end_date=require_end_date,
+                            off_days_cache=off_days_cache,
                         )
                         conn.commit()
                         success_codes.append(etf_code)
@@ -542,7 +653,7 @@ def _parse_date(value: str | None) -> date | None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Sync ETF daily kline from Yahoo Finance")
+    parser = argparse.ArgumentParser(description="Sync ETF daily kline from Hongsehuojian")
     parser.add_argument(
         "--mode",
         choices=("full", "incremental", "adj_check"),

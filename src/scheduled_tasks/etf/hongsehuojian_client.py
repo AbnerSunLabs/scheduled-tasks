@@ -22,6 +22,7 @@ from scheduled_tasks.market.ashare_trading_day import shanghai_today
 T = TypeVar("T")
 
 DEFAULT_BASE_URL = "https://www.hongsehuojian.com"
+DEFAULT_HISTORY_START = date(2004, 1, 1)
 PRICE_SOURCE = "hongsehuojian"
 VALUATION_SOURCE = "hongsehuojian"
 
@@ -36,7 +37,13 @@ ADJUST_NONE = "0"
 ADJUST_QFQ = "1"
 
 DEFAULT_PAGE_COUNT = 2000
+DEFAULT_PAGE_DELAY_SEC = 0.3
+DEFAULT_HTTP_TIMEOUT_SEC = 15.0
 USER_AGENT = "scheduled-tasks-hongsehuojian/1.0"
+
+
+class HongsehuojianTruncationError(RuntimeError):
+    """红色火箭返回缺日或复权列不完整（疑似静默截断）。"""
 
 
 def to_security_code(code: str, *, kind: str) -> str:
@@ -84,7 +91,7 @@ def retry_call(
     fn: Callable[[], T],
     *,
     attempts: int = 3,
-    base_delay_sec: float = 1.5,
+    base_delay_sec: float = 1.0,
 ) -> T:
     last_error: BaseException | None = None
     for i in range(attempts):
@@ -103,7 +110,7 @@ def _ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=certifi.where())
 
 
-def _http_get_json(url: str, *, timeout: float = 60.0) -> dict[str, Any]:
+def _http_get_json(url: str, *, timeout: float = DEFAULT_HTTP_TIMEOUT_SEC) -> dict[str, Any]:
     req = urllib.request.Request(
         url,
         headers={"Accept": "application/json", "User-Agent": USER_AGENT},
@@ -223,7 +230,9 @@ def fetch_kline_history(
     by_date: dict[date, dict[str, Any]] = {}
     cursor = end_date
     abs_count = abs(page_count)
-    for _ in range(max_pages):
+    for page_idx in range(max_pages):
+        if page_idx > 0 and DEFAULT_PAGE_DELAY_SEC > 0:
+            time.sleep(DEFAULT_PAGE_DELAY_SEC)
         page = fetch_kline_page(
             security_code,
             period=period,
@@ -233,12 +242,36 @@ def fetch_kline_history(
             base_url=base_url,
         )
         if not page:
-            break
+            if page_idx == 0:
+                break
+            raise HongsehuojianTruncationError(
+                f"{security_code} adjust={adjust}: empty continuation page at {cursor}; "
+                "possible hongsehuojian truncation"
+            )
         for row in page:
             td = parse_trade_date(row["tradeDate"])
             by_date[td] = row
         earliest = min(parse_trade_date(r["tradeDate"]) for r in page)
         if len(page) < abs_count:
+            # 遇到非空短页时，用 earliest - 1d 轻量探针确认是否真到上市首日；
+            # 若更早仍有数据，说明本页被服务端静默截断，直接抛截断异常。
+            probe_end = earliest - timedelta(days=1)
+            if DEFAULT_PAGE_DELAY_SEC > 0:
+                time.sleep(DEFAULT_PAGE_DELAY_SEC)
+            probe = fetch_kline_page(
+                security_code,
+                period=period,
+                begin=probe_end,
+                count=-5,
+                adjust=adjust,
+                base_url=base_url,
+            )
+            if probe:
+                raise HongsehuojianTruncationError(
+                    f"{security_code} adjust={adjust}: short page ({len(page)}<{abs_count}) "
+                    f"at {earliest}, but earlier bars exist (probe={len(probe)}); "
+                    "possible hongsehuojian truncation"
+                )
             break
         # 下一页：以最早日为终点再向前翻（API 会含该日，调用方去重）
         if earliest >= cursor:
@@ -288,29 +321,136 @@ def build_etf_daily_rows(
     return out
 
 
+def is_flat_zero_volume_bar(row: dict[str, Any]) -> bool:
+    """识别异常平盘零成交量行（OHLC 全相等且成交量为 0）。"""
+    volume = row.get("volume")
+    if volume is not None and volume != 0:
+        return False
+    open_ = row.get("open")
+    high = row.get("high")
+    low = row.get("low")
+    close = row.get("close")
+    if open_ is None or high is None or low is None or close is None:
+        return False
+    return open_ == high == low == close
+
+
+def build_adj_only(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """从日 K 行提取仅前复权列（adj_check 用）；与主写口径一致，四列 qfq 缺一即报错。"""
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        for col in ("open_qfq", "high_qfq", "low_qfq", "close_qfq"):
+            if r.get(col) is None:
+                raise HongsehuojianTruncationError(
+                    f"{r.get('etf_code')} {r.get('trade_date')}: missing {col} in adj_only row"
+                )
+        out.append(
+            {
+                "etf_code": r["etf_code"],
+                "trade_date": r["trade_date"],
+                "open_qfq": r["open_qfq"],
+                "high_qfq": r["high_qfq"],
+                "low_qfq": r["low_qfq"],
+                "close_qfq": r["close_qfq"],
+            }
+        )
+    return out
+
+
 def fetch_etf_daily_bundle(
     etf_code: str,
     *,
     end: date | None = None,
     max_bars: int | None = None,
     base_url: str = DEFAULT_BASE_URL,
+    require_qfq_complete: bool = False,
 ) -> list[dict[str, Any]]:
-    """拉取 ETF 不复权 + 前复权日 K 并合并（双路并行）。"""
-    from concurrent.futures import ThreadPoolExecutor
+    """拉取 ETF 不复权 + 前复权日 K 并合并（串行拉取，避免对端 TLS 断连）。
 
+    ``require_qfq_complete=True`` 时，要求不复权与前复权日期集合完全对齐且全部 OHLC/qfq 非空；
+    仅对截断类异常做有限次整组重试，不套娃放大底层网络超时。
+    """
     security = to_security_code(etf_code, kind="etf")
 
-    def _one(adjust: str) -> list[dict[str, Any]]:
-        return fetch_kline_history(
-            security, adjust=adjust, end=end, max_bars=max_bars, base_url=base_url
+    def _fetch_aligned() -> list[dict[str, Any]]:
+        raw = fetch_kline_history(
+            security, adjust=ADJUST_NONE, end=end, max_bars=max_bars, base_url=base_url
         )
+        if DEFAULT_PAGE_DELAY_SEC > 0:
+            time.sleep(DEFAULT_PAGE_DELAY_SEC)
+        qfq = fetch_kline_history(
+            security, adjust=ADJUST_QFQ, end=end, max_bars=max_bars, base_url=base_url
+        )
+        merged = build_etf_daily_rows(etf_code, raw, qfq)
+        if require_qfq_complete:
+            raw_dates = {
+                parse_trade_date(r["tradeDate"])
+                for r in raw
+                if (_num(r.get("close")) or 0) > 0
+            }
+            # 前复权价在长期分红后理论上可为 0 或负，仅按是否非空判齐
+            qfq_dates = {
+                parse_trade_date(r["tradeDate"])
+                for r in qfq
+                if _num(r.get("close")) is not None
+            }
+            if raw_dates != qfq_dates:
+                raise HongsehuojianTruncationError(
+                    f"{etf_code}: hongsehuojian raw/qfq dates mismatch "
+                    f"(raw={len(raw_dates)}, qfq={len(qfq_dates)}); possible truncation"
+                )
+            for row in merged:
+                for col in (
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "open_qfq",
+                    "high_qfq",
+                    "low_qfq",
+                    "close_qfq",
+                ):
+                    if row.get(col) is None:
+                        raise HongsehuojianTruncationError(
+                            f"{etf_code} {row['trade_date']}: incomplete bar (missing {col})"
+                        )
+        return merged
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        fut_raw = pool.submit(_one, ADJUST_NONE)
-        fut_qfq = pool.submit(_one, ADJUST_QFQ)
-        raw = fut_raw.result()
-        qfq = fut_qfq.result()
-    return build_etf_daily_rows(etf_code, raw, qfq)
+    if not require_qfq_complete:
+        return _fetch_aligned()
+
+    last_error: HongsehuojianTruncationError | None = None
+    for attempt in range(2):
+        try:
+            return _fetch_aligned()
+        except HongsehuojianTruncationError as err:
+            last_error = err
+            if attempt + 1 >= 2:
+                break
+            time.sleep(1.5 * (attempt + 1))
+    assert last_error is not None
+    raise last_error
+
+
+def fetch_anchor_close_qfq(
+    etf_code: str,
+    anchor: date,
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+) -> float | None:
+    """查单个锚点交易日在红色火箭的前复权收盘价（adj_check 用）。"""
+    security = to_security_code(etf_code, kind="etf")
+    page = fetch_kline_page(
+        security,
+        begin=anchor,
+        count=-5,
+        adjust=ADJUST_QFQ,
+        base_url=base_url,
+    )
+    for row in page:
+        if parse_trade_date(row["tradeDate"]) == anchor:
+            return _num(row.get("close"))
+    return None
 
 
 def fetch_index_daily_prices(

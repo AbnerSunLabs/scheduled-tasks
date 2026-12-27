@@ -1,7 +1,7 @@
 """官网双源校验：上交所 ETF + 中证估值 vs 库内主写。
 
 默认只比对、不写库；``--apply-official`` 才对 mismatch 行 UPDATE。
-缺日不 INSERT（补缺仍归 yfinance / 红色火箭）。
+缺日不 INSERT（补缺仍归红色火箭）。
 指数日线表已删除：指数侧仅校验 ``index_valuation.current_pe_ttm``。
 """
 
@@ -33,8 +33,8 @@ from scheduled_tasks.etf.csindex_client import (
     fetch_index_daily_bars,
     fetch_index_window,
 )
+from scheduled_tasks.etf.hongsehuojian_client import DEFAULT_HISTORY_START
 from scheduled_tasks.etf.sse_client import SSENetworkError, fetch_etf_daily_bars
-from scheduled_tasks.etf.yfinance_client import DEFAULT_HISTORY_START
 from scheduled_tasks.market.ashare_trading_day import shanghai_today
 
 _TRANSIENT_NETWORK_TYPES = (
@@ -68,7 +68,7 @@ FULL_ETF_MAX_BARS = 10_000
 MAX_MISMATCH_SAMPLES = 50
 # 全池连打 yunhq 易断连；标的间稍作间隔
 INTER_SYMBOL_DELAY_SEC = 0.8
-# 与 yfinance job 一致：池断言排除黑名单
+# 与红色火箭 ETF 日 K 主写 job 一致：池断言排除黑名单
 EXCLUDED_POOL_CODES = frozenset({"512660", "159992"})
 
 ETF_COMPARE_FIELDS = ("open", "high", "low", "close")
