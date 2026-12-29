@@ -34,8 +34,9 @@ PRICE_SOURCE = "csindex"
 VALUATION_SOURCE = "csindex"
 DEFAULT_BASE = "https://www.csindex.com.cn"
 USER_AGENT = "scheduled-tasks-csindex/1.0"
-# 与前十大持仓 20 分钟总超时对齐：14 只中证最坏 14 * (20*3 + 3) = 882s，留足余量
-REQUEST_TIMEOUT_SEC = 20.0
+# 单次 socket 阻塞 15s、单只墙钟预算 45s；配合前十大持仓 15 分钟任务软截止，远低于 20 分钟硬上限
+REQUEST_TIMEOUT_SEC = 15.0
+REQUEST_TOTAL_BUDGET_SEC = 45.0
 RETRY_ATTEMPTS = DEFAULT_RETRY_ATTEMPTS
 RETRY_BASE_DELAY_SEC = DEFAULT_RETRY_BASE_DELAY_SEC
 
@@ -66,7 +67,13 @@ def _ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=certifi.where())
 
 
-def _http_get_json(url: str, *, timeout: float = REQUEST_TIMEOUT_SEC) -> dict[str, Any]:
+def _http_get_json(
+    url: str,
+    *,
+    timeout: float = REQUEST_TIMEOUT_SEC,
+    attempts: int = RETRY_ATTEMPTS,
+    max_total_sec: float = REQUEST_TOTAL_BUDGET_SEC,
+) -> dict[str, Any]:
     def _do() -> dict[str, Any]:
         req = urllib.request.Request(
             url,
@@ -84,8 +91,9 @@ def _http_get_json(url: str, *, timeout: float = REQUEST_TIMEOUT_SEC) -> dict[st
 
     return retry_transient_http(
         _do,
-        attempts=RETRY_ATTEMPTS,
+        attempts=attempts,
         base_delay_sec=RETRY_BASE_DELAY_SEC,
+        max_total_sec=max_total_sec,
     )
 
 
@@ -113,12 +121,18 @@ def fetch_index_daily_bars(
     end: date,
     http_get_json: Callable[[str], dict[str, Any]] | None = None,
     base_url: str = DEFAULT_BASE,
+    retry_attempts: int | None = None,
 ) -> list[dict[str, Any]]:
     """拉取中证指数日 OHLC；``index_code`` 可为 ``399989.SZ``。"""
     if end < start:
         return []
     code = to_csindex_code(index_code)
-    getter = http_get_json or _http_get_json
+    if http_get_json is not None:
+        getter = http_get_json
+    elif retry_attempts is not None:
+        getter = lambda u: _http_get_json(u, attempts=retry_attempts)  # noqa: E731
+    else:
+        getter = _http_get_json
     # 官网要求 YYYYMMDD；传 ISO 日期会返回空 data（仍 code=200）
     query = urllib.parse.urlencode(
         {

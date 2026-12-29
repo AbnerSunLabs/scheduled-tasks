@@ -203,6 +203,36 @@ def test_non_last_slot_notifies_on_missing_broken_or_empty_summary(tmp_path: Pat
     assert d_empty.reason == "summary_empty_errors"
 
 
+def test_corrupted_target_and_fatal_fields_fail_open(tmp_path: Path) -> None:
+    """非字符串标的代码、空代码混杂 source、非布尔 fatal 均必须按 fail-open 立即告警。"""
+    corrupted_payloads = [
+        {"status": "failed", "errors": [{"index_code": [], "error": "bad"}]},
+        {"status": "failed", "errors": [{"index_code": "", "source": "csindex", "error": "bad"}]},
+        {"status": "failed", "errors": [{"index_code": "000300.SH", "fatal": "true"}]},
+        {"status": "failed", "errors": [{"index_code": "000300.SH", "fatal": None}]},
+    ]
+    for idx, payload in enumerate(corrupted_payloads):
+        path = _write_summary(tmp_path / f"corrupt_{idx}.json", payload)
+        decision = evaluate_alert_gate(
+            job="sync_index_levels",
+            summary_path=path,
+            is_last_slot=False,
+        )
+        assert decision.should_notify is True, f"corrupted case {idx} 应按 fail-open 告警"
+        assert decision.reason == "fatal_job_error"
+
+    explicit_false = _write_summary(
+        tmp_path / "explicit_false.json",
+        {"status": "partial", "errors": [{"index_code": "000300.SH", "fatal": False}]},
+    )
+    decision_ok = evaluate_alert_gate(
+        job="sync_index_levels",
+        summary_path=explicit_false,
+        is_last_slot=False,
+    )
+    assert decision_ok.should_notify is False
+
+
 def test_cli_writes_github_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     valid = _write_summary(
         tmp_path / "valid.json",

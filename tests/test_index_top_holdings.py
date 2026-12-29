@@ -1090,6 +1090,57 @@ def test_build_rows_rejects_a_non_text_security_field() -> None:
         build_rows("000905.SH", "csindex", industry)
 
 
+def test_sync_index_top_holdings_aborts_cleanly_when_runtime_budget_exceeded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """超过任务软截止时有序中止剩余指数，写 fatal=True 并由 alert_gate 立即放行告警。"""
+    import json
+
+    from scheduled_tasks.alert_gate import evaluate_alert_gate
+
+    monkeypatch.setattr(f"{MODULE}.replace_index_top_holdings", lambda *_a, **_k: 10)
+    now_sec = [0.0]
+    fetched: list[str] = []
+
+    def slow_fetch(index_code: str, _source: str) -> dict:
+        fetched.append(index_code)
+        now_sec[0] += 100.0
+        return csindex_snapshot(index_code=index_code, as_of_date="2026-12-28")
+
+    class FakeConn:
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    summary = sync_index_top_holdings(
+        FakeConn(),
+        session_day=date(2026, 12, 28),
+        require_session=True,
+        fetch=slow_fetch,
+        max_runtime_sec=250.0,
+        monotonic_fn=lambda: now_sec[0],
+    )
+    assert len(fetched) == 3
+    assert summary.status == "partial"
+    assert len(summary.success_codes) == 3
+    assert len(summary.failure_codes) == len(INDEX_HOLDING_SPECS) - 3
+    assert summary.errors[-1]["fatal"] is True
+    assert summary.errors[-1]["index_code"] == "*"
+
+    summary_file = tmp_path / "holdings_timeout.json"
+    summary_file.write_text(json.dumps(summary.to_dict(), ensure_ascii=False), encoding="utf-8")
+    decision = evaluate_alert_gate(
+        job="sync_index_top_holdings",
+        summary_path=summary_file,
+        is_last_slot=False,
+    )
+    assert decision.should_notify is True
+    assert decision.reason == "fatal_job_error"
+
+
 def test_duplicate_security_and_mismatched_precise_weight_are_refused() -> None:
     duplicated = csindex_snapshot()
     duplicated["rows"][1]["security_code"] = duplicated["rows"][0]["security_code"]

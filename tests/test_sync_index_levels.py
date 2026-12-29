@@ -122,7 +122,7 @@ def test_keeps_the_real_bar_when_the_window_starts_on_a_trading_day() -> None:
 def test_sync_writes_close_only_and_keeps_valuation_null(monkeypatch: pytest.MonkeyPatch) -> None:
     written: list[dict] = []
 
-    def fake_csi(index_code: str, *, start: date, end: date) -> list[dict]:
+    def fake_csi(index_code: str, *, start: date, end: date, **_kwargs: Any) -> list[dict]:
         assert end >= start
         return [
             {
@@ -205,7 +205,7 @@ def test_sync_writes_close_only_and_keeps_valuation_null(monkeypatch: pytest.Mon
 def test_sync_marks_stale_ashare_index_failed_but_allows_overseas_lag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_csi(index_code: str, *, start: date, end: date) -> list[dict]:
+    def fake_csi(index_code: str, *, start: date, end: date, **_kwargs: Any) -> list[dict]:
         del start, end
         # 000905.SH 停在前一天，其余 A 股中证指数有当天收盘
         td = "2026-10-19" if index_code == "000905.SH" else "2026-10-20"
@@ -294,7 +294,7 @@ def test_retry_run_skips_already_synced_indices_and_refreshes_hongsehuojian_clos
     """定时重跑跳过当天已有同源收盘的指数与同日已成功非 A 股指数，但不能跳过估值写的 000300.SH。"""
     fetched: list[str] = []
 
-    def fake_csi(index_code: str, *, start: date, end: date) -> list[dict]:
+    def fake_csi(index_code: str, *, start: date, end: date, **_kwargs: Any) -> list[dict]:
         del start, end
         fetched.append(index_code)
         return [{"trade_date": "2026-12-28", "close": 5897.71}]
@@ -385,7 +385,7 @@ def test_stale_csindex_retries_and_recovers_within_same_run(
     calls = {"000852.SH": 0}
     sleeps: list[float] = []
 
-    def fake_csi(index_code: str, *, start: date, end: date) -> list[dict]:
+    def fake_csi(index_code: str, *, start: date, end: date, **_kwargs: Any) -> list[dict]:
         del start, end
         if index_code == "000852.SH":
             calls["000852.SH"] += 1
@@ -452,7 +452,7 @@ def test_stale_csindex_retries_across_empty_response_and_transient_error(
     calls = {"000852.SH": 0, "000300.SH": 0}
     sleeps: list[float] = []
 
-    def fake_csi(index_code: str, *, start: date, end: date) -> list[dict]:
+    def fake_csi(index_code: str, *, start: date, end: date, **_kwargs: Any) -> list[dict]:
         del start, end
         if index_code == "000852.SH":
             calls["000852.SH"] += 1
@@ -542,6 +542,112 @@ def test_fetch_sync_run_success_codes_filters_require_session_date_only() -> Non
     )
     assert codes == {"SPX.OTH", "USDCNH.OTH"}
     assert "require_session_date" in executed_sql[0]
+    assert "post_close_session" in executed_sql[0]
+
+
+def test_is_post_close_session_blocks_intraday_manual_run_with_today_date() -> None:
+    """15:30 盘中手填当天日期运行不得标为 post_close_session，16:05 后及次日补跑才为 True。"""
+    from scheduled_tasks.jobs.sync_index_levels import is_post_close_session
+
+    sh = ZoneInfo("Asia/Shanghai")
+    day = date(2026, 12, 29)
+    assert is_post_close_session(day, now=datetime(2026, 12, 29, 15, 30, tzinfo=sh)) is False
+    assert is_post_close_session(day, now=datetime(2026, 12, 29, 16, 4, tzinfo=sh)) is False
+    assert is_post_close_session(day, now=datetime(2026, 12, 29, 16, 5, tzinfo=sh)) is True
+    assert is_post_close_session(day, now=datetime(2026, 12, 29, 19, 30, tzinfo=sh)) is True
+    assert is_post_close_session(day, now=datetime(2026, 12, 30, 9, 0, tzinfo=sh)) is True
+
+
+def test_csindex_persistent_timeout_calls_urlopen_at_most_3_times(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """穿透到底层 urlopen：中证持续超时时两层共用 3 次预算，绝不放大成 9 次。"""
+    from scheduled_tasks.jobs.sync_index_levels import _fetch_closes_with_stale_retry
+
+    urlopen_calls = 0
+
+    def always_timeout(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal urlopen_calls
+        urlopen_calls += 1
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr("urllib.request.urlopen", always_timeout)
+    monkeypatch.setattr("scheduled_tasks.http_retry.time.sleep", lambda _s: None)
+
+    with pytest.raises(TimeoutError):
+        _fetch_closes_with_stale_retry(
+            "000852.SH",
+            "csindex",
+            start=date(2026, 12, 20),
+            end=date(2026, 12, 28),
+            session_day=date(2026, 12, 28),
+            require_session_date=True,
+            stale_retries=2,
+            retry_base_sec=0.0,
+            sleep_fn=lambda _s: None,
+        )
+    assert urlopen_calls == 3
+
+
+def test_stale_csindex_preserves_trailing_network_error_in_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """首次拿到旧数据后两次重拉超时，既保留历史行写库又在报错中保留尾部网络异常。"""
+    calls = {"000852.SH": 0}
+
+    def fake_csi(index_code: str, *, start: date, end: date, **_kwargs: Any) -> list[dict]:
+        del start, end
+        if index_code == "000852.SH":
+            calls["000852.SH"] += 1
+            if calls["000852.SH"] == 1:
+                return [{"trade_date": "2026-12-24", "close": 6064.37}]
+            raise TimeoutError("csindex read timed out")
+        return [{"trade_date": "2026-12-28", "close": 3899.96}]
+
+    monkeypatch.setattr("scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_bars", fake_csi)
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_eastmoney_index_closes",
+        lambda _code, **_k: [{"trade_date": date(2026, 12, 28), "close": 2300.0}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_usdcnh_daily_closes",
+        lambda **_k: [{"trade_date": "2026-12-25", "close": 7.0}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_price_sources_on_date",
+        lambda *_a, **_k: {},
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_sync_run_success_codes_for_session",
+        lambda *_a, **_k: set(),
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.ensure_index_row",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.upsert_index_daily_metrics",
+        lambda _conn, rows: len(rows),
+    )
+
+    class Conn:
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    summary = sync_all_index_levels(
+        Conn(),
+        today=date(2026, 12, 28),
+        lookback_days=10,
+        require_session_date=True,
+        sleep_fn=lambda _s: None,
+    )
+    assert summary.status == "partial"
+    assert summary.failure_codes == ["000852.SH"]
+    assert summary.row_counts["000852.SH"] == 1
+    assert "last_retry_error=csindex read timed out" in summary.errors[0]["error"]
 
 
 def test_latest_index_dispatch_migration_matches_all_index_level_specs() -> None:
@@ -587,3 +693,4 @@ def test_latest_index_dispatch_migration_matches_all_index_level_specs() -> None
     assert "price_source = 'csindex'" in body
     assert "price_source = 'eastmoney'" in body
     assert "require_session_date" in body
+    assert "post_close_session" in body

@@ -128,22 +128,71 @@ def test_clients_retry_on_remote_disconnect_and_send_connection_close(
     assert any(h.get("referer") == "https://quote.eastmoney.com/" for h in seen_headers)
 
 
+def test_retry_closes_discarded_http_error_and_stops_on_total_budget() -> None:
+    """退避前必须关闭将被丢弃的 HTTPError 响应，且慢响应耗尽总墙钟预算时停止重试。"""
+    closed_flags: list[bool] = []
+
+    class TrackedFP(io.BytesIO):
+        def close(self) -> None:
+            closed_flags.append(True)
+            super().close()
+
+    attempts = 0
+
+    def fail_503_then_ok() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise urllib.error.HTTPError(
+                "https://example.com", 503, "Unavailable", {}, TrackedFP(b"busy")
+            )
+        return "ok"
+
+    assert retry_transient_http(fail_503_then_ok, attempts=3, sleep_fn=lambda _: None) == "ok"
+    assert closed_flags == [True]
+
+    # 模拟慢响应：单次耗时 0.4s，总预算 0.5s，退避 1.0s 会超预算，必须立刻停止不再重发
+    clock_val = [0.0]
+    slow_calls = 0
+
+    def slow_fail() -> str:
+        nonlocal slow_calls
+        slow_calls += 1
+        clock_val[0] += 0.4
+        raise TimeoutError("slow read")
+
+    with pytest.raises(TimeoutError):
+        retry_transient_http(
+            slow_fail,
+            attempts=3,
+            base_delay_sec=1.0,
+            max_total_sec=0.5,
+            sleep_fn=lambda d: clock_val.__setitem__(0, clock_val[0] + d),
+            monotonic_fn=lambda: clock_val[0],
+        )
+    assert slow_calls == 1
+
+
 def test_top_holdings_worst_case_retry_budget_fits_within_20_minute_timeout() -> None:
-    """14 只中证 + 1 只国证全部满额超时再加 120s 准备时间，仍必须低于工作流 20 分钟时限。"""
+    """单只预算与整项任务软截止均必须留足余量，远低于工作流 20 分钟硬上限。"""
+    from scheduled_tasks.jobs.sync_index_top_holdings import DEFAULT_MAX_RUNTIME_SEC
+
     csindex_count = sum(1 for _code, source in INDEX_HOLDING_SPECS if source == "csindex")
     cnindex_count = sum(1 for _code, source in INDEX_HOLDING_SPECS if source == "cnindex")
-    backoff_per_symbol = sum(
-        csindex_client.RETRY_BASE_DELAY_SEC * i
-        for i in range(1, csindex_client.RETRY_ATTEMPTS)
+    # 任务软截止 + 单只最坏上限 + 准备/收尾余量 均不得逼近 20 分钟硬上限
+    assert DEFAULT_MAX_RUNTIME_SEC <= 15 * 60
+    assert (
+        DEFAULT_MAX_RUNTIME_SEC
+        + max(csindex_client.REQUEST_TOTAL_BUDGET_SEC, cnindex_client.REQUEST_TIMEOUT_SEC)
+        + 120
+        <= 20 * 60
     )
-    worst_csindex_per_symbol = (
-        csindex_client.REQUEST_TIMEOUT_SEC * csindex_client.RETRY_ATTEMPTS + backoff_per_symbol
-    )
-    total_worst_sec = (
-        csindex_count * worst_csindex_per_symbol
+    # 即使仅按正常单只总预算累加，也远低于 20 分钟
+    total_budget_sec = (
+        csindex_count * csindex_client.REQUEST_TOTAL_BUDGET_SEC
         + cnindex_count * cnindex_client.REQUEST_TIMEOUT_SEC
         + 120
     )
-    assert total_worst_sec <= 20 * 60, (
-        f"前十大持仓最坏耗时 {total_worst_sec:.0f}s 超过 20 分钟工作流时限"
+    assert total_budget_sec <= 20 * 60, (
+        f"前十大持仓累计预算 {total_budget_sec:.0f}s 超过 20 分钟工作流时限"
     )

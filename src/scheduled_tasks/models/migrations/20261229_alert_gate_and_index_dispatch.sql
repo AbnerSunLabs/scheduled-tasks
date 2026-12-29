@@ -4,7 +4,7 @@
 -- 2. dispatch_index_level_sync 判停与 sync_index_levels 共用同一完成口径：
 --    - 14 只中证 A 股指数当天有 price_source='csindex' 的非空收盘
 --    - 2 只东财 A 股指数当天有 price_source='eastmoney' 的非空收盘
---    - 4 只非 A 股指数当天有匹配 price_source 的非空收盘，或同日定时运行（require_session_date=true）已记入 success_codes
+--    - 4 只非 A 股指数当天有匹配 price_source 的非空收盘，或同日收盘后定时运行（require_session_date=true 且 post_close_session=true）已记入 success_codes
 --    三项全满足才跳过后续档位；否则继续派发，避免中间档静默后整晚漏跑漏报。
 -- 仅替换函数定义，不改动已登记的 cron.job 时点（仍由 tests/test_alarm_slots.py 守卫）。
 
@@ -73,6 +73,7 @@ begin
       and r.status in ('success', 'partial')
       and r.meta->>'session_date' = to_char(session_day, 'YYYY-MM-DD')
       and coalesce((r.meta->>'require_session_date')::boolean, false) is true
+      and coalesce((r.meta->>'post_close_session')::boolean, false) is true
       and spec.code = any(r.success_codes)
   );
 

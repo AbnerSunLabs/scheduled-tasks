@@ -188,7 +188,7 @@ def finish_sync_run(
     conn: Connection[dict[str, Any]],
     run_id: int,
     success_codes: list[str],
-    failures: list[dict[str, str]],
+    failures: list[dict[str, Any]],
     meta: dict[str, Any] | None = None,
 ) -> None:
     status = "success"
@@ -696,9 +696,10 @@ def fetch_sync_run_success_codes_for_session(
     job_name: str,
     session_date: date,
 ) -> set[str]:
-    """查询同一 session_date 定时收盘后运行记录（require_session_date=true）里成功过的代码并集。
+    """查询同一 session_date 收盘后定时运行记录里成功过的代码并集。
 
-    必须过滤 require_session_date=true，避免盘中手点运行（港股未收盘仅写历史价）屏蔽晚间定时同步。
+    必须同时满足 require_session_date=true 与 post_close_session=true（港股 16:00 收盘后启动），
+    避免盘中手点（无论是否填写当天日期）因港股未收盘而屏蔽晚间定时同步。
     """
     with conn.cursor() as cur:
         cur.execute(
@@ -709,6 +710,7 @@ def fetch_sync_run_success_codes_for_session(
               and status in ('success', 'partial')
               and meta->>'session_date' = %s
               and coalesce((meta->>'require_session_date')::boolean, false) is true
+              and coalesce((meta->>'post_close_session')::boolean, false) is true
               and success_codes is not null
             """,
             (job_name, session_date.isoformat()),

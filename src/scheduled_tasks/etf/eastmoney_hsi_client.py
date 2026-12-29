@@ -34,7 +34,8 @@ NY = ZoneInfo("America/New_York")
 SH = ZoneInfo("Asia/Shanghai")
 CLOSE_HOUR = 16
 USER_AGENT = "scheduled-tasks-eastmoney-hsi/1.0"
-REQUEST_TIMEOUT_SEC = 20.0
+REQUEST_TIMEOUT_SEC = 15.0
+REQUEST_TOTAL_BUDGET_SEC = 45.0
 # secid、收盘时区、收盘钟点。创业板指、创业板R 不在中证官网样本里；标普按美东收盘，不沿用港股。
 INDEX_SESSIONS: dict[str, tuple[str, ZoneInfo, int]] = {
     "HSI.HI": ("100.HSI", HK, CLOSE_HOUR),
@@ -71,6 +72,7 @@ def _http_get_json(url: str, *, timeout: float = REQUEST_TIMEOUT_SEC) -> dict[st
         _do,
         attempts=DEFAULT_RETRY_ATTEMPTS,
         base_delay_sec=DEFAULT_RETRY_BASE_DELAY_SEC,
+        max_total_sec=REQUEST_TOTAL_BUDGET_SEC,
     )
 
 

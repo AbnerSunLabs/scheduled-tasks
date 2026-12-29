@@ -46,21 +46,23 @@ def _is_fatal_error_entry(item: Any) -> bool:
     """判定单条错误记录是否为任务级致命异常，而非单只标的/数据源的常规失败。"""
     if not isinstance(item, dict):
         return True
-    if item.get("fatal") is True:
+    # fail-open：fatal 字段只要存在，仅允许明确的布尔 False 放行，其余（True 或损坏值）均告警
+    if "fatal" in item and item["fatal"] is not False:
         return True
     if item.get("traceback"):
         return True
-    # 标的代码缺失、空字符串或 '*'（涵盖估值无 code、持仓空 index_code 等）均视作崩溃
+    # 标的代码仅接受非空字符串；非字符串（如 []）、空白或 '*' 均视作损坏/任务级崩溃
     has_valid_target = False
     for field_name in _TARGET_ID_FIELDS:
         if field_name not in item:
             continue
         raw_val = item.get(field_name)
-        val = str(raw_val).strip() if raw_val is not None else ""
-        if val == "*":
+        if not isinstance(raw_val, str):
             return True
-        if val:
-            has_valid_target = True
+        val = raw_val.strip()
+        if not val or val == "*":
+            return True
+        has_valid_target = True
     return not has_valid_target
 
 

@@ -7,9 +7,11 @@ import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from datetime import time as dt_time
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from scheduled_tasks.config import load_settings
 from scheduled_tasks.db import (
@@ -40,7 +42,10 @@ from scheduled_tasks.market.ashare_trading_day import shanghai_today
 JOB_NAME = "sync_index_levels"
 SUMMARY_PATH = Path("artifacts/sync_index_levels_summary.json")
 DEFAULT_LOOKBACK_DAYS = 45
-# 中证官网偶发命中未同步完成的旧缓存节点，遇到未覆盖当天收盘时短暂退避重拉
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+# A 股（15:00）与港股（16:00）均已收盘并留 5 分钟缓冲；早于此时刻启动的运行不得参与晚间跳重或判停
+POST_CLOSE_CUTOFF = dt_time(16, 5)
+# 中证官网偶发命中未同步完成的旧缓存节点，遇到未覆盖当天收盘时短暂退避重拉（与底层共用 3 次预算）
 STALE_CSINDEX_RETRIES = 2
 STALE_CSINDEX_RETRY_BASE_SEC = 2.0
 # A 股交易日收盘后必须覆盖当天日期的后缀；港股/美股/离岸汇率休市日与收盘时区不同，不强求上海当日
@@ -84,6 +89,14 @@ def is_ashare_index(index_code: str) -> bool:
     return index_code.rsplit(".", 1)[-1] in ASHARE_INDEX_SUFFIXES
 
 
+def is_post_close_session(session_day: date, *, now: datetime | None = None) -> bool:
+    """判定本次运行启动时刻是否在当日 A 股与港股均已收盘（上海 16:05）之后。"""
+    now_sh = (now or datetime.now(SHANGHAI)).astimezone(SHANGHAI)
+    return now_sh.date() > session_day or (
+        now_sh.date() == session_day and now_sh.time() >= POST_CLOSE_CUTOFF
+    )
+
+
 def covers_session(rows: list[dict[str, Any]], session_day: date) -> bool:
     target = session_day.isoformat()
     return any(str(row.get("trade_date"))[:10] == target for row in rows)
@@ -96,7 +109,7 @@ class SyncSummary:
     success_codes: list[str] = field(default_factory=list)
     skipped_codes: list[str] = field(default_factory=list)
     failure_codes: list[str] = field(default_factory=list)
-    errors: list[dict[str, str]] = field(default_factory=list)
+    errors: list[dict[str, Any]] = field(default_factory=list)
     row_counts: dict[str, int] = field(default_factory=dict)
     latest_trade_dates: dict[str, str] = field(default_factory=dict)
 
@@ -155,6 +168,7 @@ def fetch_closes(
     *,
     start: date,
     end: date,
+    csindex_retry_attempts: int | None = None,
 ) -> list[dict[str, Any]]:
     if source == EASTMONEY_PRICE_SOURCE:
         bars = fetch_eastmoney_index_closes(index_code, start=start, end=end)
@@ -174,7 +188,15 @@ def fetch_closes(
             for bar in bars
         ]
     if source == "csindex":
-        bars = fetch_index_daily_bars(index_code, start=start, end=end)
+        if csindex_retry_attempts is not None:
+            bars = fetch_index_daily_bars(
+                index_code,
+                start=start,
+                end=end,
+                retry_attempts=csindex_retry_attempts,
+            )
+        else:
+            bars = fetch_index_daily_bars(index_code, start=start, end=end)
         rows = [
             _close_row(index_code, str(bar["trade_date"]), float(bar["close"]), "csindex")
             for bar in bars
@@ -197,17 +219,25 @@ def _fetch_closes_with_stale_retry(
     stale_retries: int,
     retry_base_sec: float,
     sleep_fn: Callable[[float], None],
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], BaseException | None]:
     allow_stale_retry = (
         require_session_date and source == "csindex" and is_ashare_index(index_code)
     )
     total_attempts = 1 + (max(stale_retries, 0) if allow_stale_retry else 0)
+    # 开启外层多轮重拉时，把底层 csindex_client 重试次数设为 1，两层共用 1+stale_retries 总额度
+    inner_attempts = 1 if allow_stale_retry and total_attempts > 1 else None
     last_rows: list[dict[str, Any]] | None = None
     last_error: BaseException | None = None
 
     for attempt in range(total_attempts):
         try:
-            rows = fetch_closes(index_code, source, start=start, end=end)
+            rows = fetch_closes(
+                index_code,
+                source,
+                start=start,
+                end=end,
+                csindex_retry_attempts=inner_attempts,
+            )
         except Exception as exc:  # noqa: BLE001
             retryable = allow_stale_retry and (
                 isinstance(exc, _EmptyCsindexCloseError) or is_retryable_http_error(exc)
@@ -221,13 +251,14 @@ def _fetch_closes_with_stale_retry(
             break
 
         last_rows = rows
+        last_error = None
         if not allow_stale_retry or covers_session(rows, session_day):
-            return rows
+            return rows, None
         if attempt + 1 < total_attempts:
             sleep_fn(retry_base_sec * (attempt + 1))
 
     if last_rows is not None:
-        return last_rows
+        return last_rows, last_error
     assert last_error is not None
     raise last_error
 
@@ -269,7 +300,7 @@ def sync_all_index_levels(
             continue
 
         try:
-            rows = _fetch_closes_with_stale_retry(
+            rows, last_retry_error = _fetch_closes_with_stale_retry(
                 index_code,
                 source,
                 start=start,
@@ -294,15 +325,13 @@ def sync_all_index_levels(
                 and not covers_session(rows, session_day)
             ):
                 summary.failure_codes.append(index_code)
-                summary.errors.append(
-                    {
-                        "index_code": index_code,
-                        "error": (
-                            f"close for {session_day.isoformat()} is not published yet "
-                            f"(latest={summary.latest_trade_dates.get(index_code, 'none')})"
-                        ),
-                    }
+                err_msg = (
+                    f"close for {session_day.isoformat()} is not published yet "
+                    f"(latest={summary.latest_trade_dates.get(index_code, 'none')})"
                 )
+                if last_retry_error is not None:
+                    err_msg += f"; last_retry_error={last_retry_error}"
+                summary.errors.append({"index_code": index_code, "error": err_msg})
             else:
                 summary.success_codes.append(index_code)
         except Exception as exc:  # noqa: BLE001 — 单只失败只回滚这一只
@@ -335,6 +364,8 @@ def run(*, lookback_days: int = DEFAULT_LOOKBACK_DAYS) -> SyncSummary:
     session_day = resolve_session_date(raw_session_date)
     # 闹钟带 SESSION_DATE 时严格要求 A 股指数覆盖当天；手点未填日期时不强求（如休市日手动补跑）
     require_session_date = bool((raw_session_date or "").strip())
+    # 在运行启动时记录是否已过当日港股收盘，避免盘中手填当天日期的运行污染晚间跳重与判停
+    post_close_session = is_post_close_session(session_day)
     codes = tuple(spec[0] for spec in INDEX_LEVEL_SPECS)
     conn = connect(settings.database_url)
     summary = SyncSummary()
@@ -349,6 +380,7 @@ def run(*, lookback_days: int = DEFAULT_LOOKBACK_DAYS) -> SyncSummary:
                 "index_count": len(codes),
                 "session_date": session_day.isoformat(),
                 "require_session_date": require_session_date,
+                "post_close_session": post_close_session,
             },
         )
         summary = sync_all_index_levels(

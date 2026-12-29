@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
@@ -35,6 +36,8 @@ from scheduled_tasks.jobs.sync_index_levels import resolve_session_date
 
 JOB_NAME = "sync_index_top_holdings"
 SUMMARY_PATH = Path("artifacts/sync_index_top_holdings_summary.json")
+# 工作流硬超时 20 分钟；软截止设在 15 分钟，预留 5 分钟写摘要、收尾 sync_runs 与发告警
+DEFAULT_MAX_RUNTIME_SEC = 15 * 60.0
 HOLDING_COUNT = 10
 # 整只指数是 100%。十条公布的权重各自保留两位小数，相加最多比真实值多出十个「半个末位」，也就是 0.05
 TOTAL_SLACK_HUNDREDTHS = HOLDING_COUNT // 2
@@ -75,7 +78,7 @@ class SyncSummary:
     run_id: int | None = None
     success_codes: list[str] = field(default_factory=list)
     failure_codes: list[str] = field(default_factory=list)
-    errors: list[dict[str, str]] = field(default_factory=list)
+    errors: list[dict[str, Any]] = field(default_factory=list)
     row_counts: dict[str, int] = field(default_factory=dict)
     as_of_dates: dict[str, str] = field(default_factory=dict)
 
@@ -201,14 +204,33 @@ def sync_index_top_holdings(
     session_day: date,
     require_session: bool,
     fetch: Callable[[str, str], dict[str, Any] | None] = fetch_snapshot,
+    max_runtime_sec: float = DEFAULT_MAX_RUNTIME_SEC,
+    monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> SyncSummary:
     """逐只取、逐只写。单只失败只回滚这一只。
 
     ``require_session`` 为真（闹钟带着日期叫的）：官网这一期的数据日不是那一天就算没完成，
     留给下一档再试。为假（手点运行、回填）：官网最新的一期写进去就算完成。
+    达到 ``max_runtime_sec`` 软截止时有序中止剩余指数，确保摘要、收尾与告警按时落地。
     """
     summary = SyncSummary()
-    for index_code, source in INDEX_HOLDING_SPECS:
+    deadline = monotonic_fn() + max_runtime_sec
+    for idx, (index_code, source) in enumerate(INDEX_HOLDING_SPECS):
+        if monotonic_fn() >= deadline:
+            remaining = [code for code, _ in INDEX_HOLDING_SPECS[idx:]]
+            summary.failure_codes.extend(remaining)
+            summary.errors.append(
+                {
+                    "index_code": "*",
+                    "error": (
+                        f"job runtime budget ({int(max_runtime_sec)}s) exceeded; "
+                        f"skipped remaining {len(remaining)} indices: {','.join(remaining)}"
+                    ),
+                    "fatal": True,
+                }
+            )
+            _apply_status(summary)
+            return summary
         try:
             snapshot = fetch(index_code, source)
             if snapshot is None:

@@ -191,7 +191,7 @@ class SyncSummary:
     industry_weight_rows: int = 0
     industry_weight_as_of: str | None = None
     mismatches: list[dict[str, Any]] = field(default_factory=list)
-    error_summary: list[dict[str, str]] = field(default_factory=list)
+    error_summary: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {

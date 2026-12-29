@@ -1,4 +1,4 @@
-"""上游行情/净值接口的瞬时网络错误退避重试。"""
+"""上游行情/净值接口的瞬时网络错误退避重试（带单次调用墙钟预算与响应关闭）。"""
 
 from __future__ import annotations
 
@@ -41,19 +41,25 @@ def retry_transient_http(
     *,
     attempts: int = DEFAULT_RETRY_ATTEMPTS,
     base_delay_sec: float = DEFAULT_RETRY_BASE_DELAY_SEC,
+    max_total_sec: float | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> T:
-    """线性退避重试瞬时 HTTP/网络异常，最后一次失败原样抛出。"""
+    """线性退避重试瞬时 HTTP/网络异常；超墙钟预算或最后一次失败原样抛出。"""
     if attempts < 1:
         raise ValueError("attempts must be >= 1")
-    last_error: BaseException | None = None
+    deadline = (monotonic_fn() + max_total_sec) if max_total_sec is not None else None
     for attempt in range(attempts):
         try:
             return fn()
         except Exception as exc:  # noqa: BLE001
-            if not is_retryable_http_error(exc) or attempt + 1 >= attempts:
+            is_last = attempt + 1 >= attempts
+            if is_last or not is_retryable_http_error(exc):
                 raise
-            last_error = exc
-            sleep_fn(base_delay_sec * (attempt + 1))
-    assert last_error is not None
-    raise last_error
+            delay = base_delay_sec * (attempt + 1)
+            if deadline is not None and monotonic_fn() + delay >= deadline:
+                raise
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            sleep_fn(delay)
+    raise AssertionError("unreachable")

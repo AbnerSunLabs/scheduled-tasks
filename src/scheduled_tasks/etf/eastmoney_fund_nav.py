@@ -28,7 +28,8 @@ from scheduled_tasks.http_retry import (
 PRICE_SOURCE = "eastmoney"
 SCRIPT_URL = "https://fund.eastmoney.com/pingzhongdata/{code}.js"
 USER_AGENT = "scheduled-tasks-eastmoney-fund-nav/1.0"
-REQUEST_TIMEOUT_SEC = 20.0
+REQUEST_TIMEOUT_SEC = 15.0
+REQUEST_TOTAL_BUDGET_SEC = 45.0
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 _TREND = re.compile(r"Data_netWorthTrend\s*=\s*(\[[\s\S]*?\]);")
 
@@ -55,6 +56,7 @@ def _http_get_text(url: str, *, timeout: float = REQUEST_TIMEOUT_SEC) -> str:
         _do,
         attempts=DEFAULT_RETRY_ATTEMPTS,
         base_delay_sec=DEFAULT_RETRY_BASE_DELAY_SEC,
+        max_total_sec=REQUEST_TOTAL_BUDGET_SEC,
     )
 
 
