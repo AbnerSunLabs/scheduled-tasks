@@ -26,6 +26,8 @@ jobs:
     concurrency:
       group: sync-xian-real-estate
       cancel-in-progress: false
+    outputs:
+      should_notify: ${{ steps.alert_gate.outputs.should_notify }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -49,6 +51,7 @@ jobs:
         run: python -m pip install -e .
 
       - name: Sync Xi'an real estate datasets
+        id: sync_job
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           SYNC_MODE: ${{ inputs.mode || 'incremental' }}
@@ -63,9 +66,23 @@ jobs:
           path: artifacts/sync_xian_real_estate_summary.json
           if-no-files-found: warn
 
+      - name: Evaluate Bark alert gate
+        id: alert_gate
+        if: failure() && steps.sync_job.outcome == 'failure'
+        env:
+          SESSION_DATE: ${{ inputs.session_date }}
+          SYNC_MODE: ${{ inputs.mode || 'incremental' }}
+        run: |
+          python -m scheduled_tasks.alert_gate \
+            --job sync_xian_real_estate \
+            --summary-path artifacts/sync_xian_real_estate_summary.json \
+            --session-date "${SESSION_DATE:-}" \
+            --mode "${SYNC_MODE:-}" \
+            --github-output
+
   notify-bark:
     needs: sync-xian-real-estate
-    if: failure()
+    if: failure() && needs.sync-xian-real-estate.outputs.should_notify != 'false'
     runs-on: ubuntu-latest
     steps:
       - name: Download summary artifact

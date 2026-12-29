@@ -42,7 +42,7 @@ GitHub Actions 定时任务：将 **红色火箭（`hongsehuojian`）** ETF 日 
 - 新浪离岸日线 `fx_susdcnh`：美元兑人民币 `USDCNH.OTH`，收盘按 1 美元计。`indices.code` 用已有的 `OTH` 后缀。
 - 只写 `index_daily_metrics.close` 与 `price_source`（`csindex` / `eastmoney` / `sina`）；PE/PB 传空，不覆盖红色火箭已有估值。
 - 入口：`python -m scheduled_tasks.jobs.sync_index_levels`。
-- 闹钟在数据库里：工作日北京时间 19:30、20:30、21:30 叫醒 `Sync index levels`，并写上当天日期。这一天的全部 16 只 A 股指数收盘均已经在库里就不再叫。手点运行可以不填日期。
+- 闹钟在数据库里：工作日北京时间 19:30、20:30、21:30 叫醒 `Sync index levels`，并写上当天日期。这一天的全部 16 只 A 股指数收盘均已经在库里就不再叫。定时重跑会跳过当天已有同源收盘的指数以及同日已成功的非 A 股指数，只补缺项；手点运行不填日期时全量刷新。
 
 ### 指数前十大持仓
 
@@ -79,7 +79,7 @@ GitHub Actions 定时任务：将 **红色火箭（`hongsehuojian`）** ETF 日 
 - 下线账本 12 表：`20260820_drop_cockpit_ledger.sql`（跑完 20260710 后必须再跑，避免空表被重建）
 - 下线汇率：`20260721_drop_fx_rates.sql`
 
-全部 7 个定时工作流（ETF 日 K、指数估值、指数收盘、指数前十大持仓、场外基金净值、官网双源校验、西安楼市）在主任务失败或部分失败时均通过 **Bark** 推送（`BARK_KEY`），附带失败标的/数据源摘要与本次 GitHub Actions 运行链接。无邮箱通知 step。
+全部 7 个工作流（ETF 日 K、指数估值、指数收盘、指数前十大持仓、场外基金净值、官网双源校验、西安楼市）在主任务失败或部分失败时均通过 **Bark** 推送（`BARK_KEY`），附带失败标的/数据源摘要与本次 GitHub Actions 运行链接。其中 6 个多档重试的定时工作流接入了末档告警闸门（`src/scheduled_tasks/alert_gate.py`，与 `tests/test_alarm_slots.py` 自动对账）：仅在当天最后一档仍未补齐、发生任务级异常崩溃（无摘要或 `*` 错）、或手动触发失败时推送，中间重试档静默等待自动补跑。无邮箱通知 step。
 
 > 说明：`sync_runs.index_codes` 为历史命名遗留，语义为「本 run 涉及的标的代码」。
 

@@ -43,6 +43,7 @@ jobs:
       cal_date: ${{ steps.gate.outputs.cal_date }}
       calendar_error: ${{ steps.gate.outputs.error }}
       calendar_source: ${{ steps.gate.outputs.source }}
+      should_notify: ${{ steps.alert_gate.outputs.should_notify }}
 
     steps:
       - name: Checkout code
@@ -74,6 +75,7 @@ jobs:
           date: ${{ inputs.session_date }}
 
       - name: Sync index valuation
+        id: sync_job
         if: steps.gate.outputs.should_run == 'true'
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -98,9 +100,30 @@ jobs:
           path: artifacts/sync_hongsehuojian_fill_validate_summary.json
           if-no-files-found: warn
 
+      - name: Evaluate Bark alert gate
+        id: alert_gate
+        if: failure() && steps.sync_job.outcome == 'failure'
+        env:
+          SESSION_DATE: ${{ inputs.session_date }}
+          SYNC_MODE: ${{ inputs.mode }}
+          ETF_CODE: ${{ inputs.etf_code }}
+          INDEX_CODE: ${{ inputs.index_code }}
+        run: |
+          args=(
+            --job sync_index_valuation
+            --summary-path artifacts/sync_hongsehuojian_fill_validate_summary.json
+            --session-date "${SESSION_DATE:-}"
+            --mode "${SYNC_MODE:-}"
+            --github-output
+          )
+          if [ "${ETF_CODE:-510300}" != "510300" ] || [ "${INDEX_CODE:-000300.SH}" != "000300.SH" ]; then
+            args+=(--manual)
+          fi
+          python -m scheduled_tasks.alert_gate "${args[@]}"
+
   notify-bark:
     needs: sync-index-valuation
-    if: failure()
+    if: failure() && needs.sync-index-valuation.outputs.should_notify != 'false'
     runs-on: ubuntu-latest
     steps:
       - name: Download summary artifact

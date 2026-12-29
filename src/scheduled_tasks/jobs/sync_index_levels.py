@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
@@ -14,6 +16,8 @@ from scheduled_tasks.db import (
     connect,
     create_sync_run,
     ensure_index_row,
+    fetch_index_daily_price_sources_on_date,
+    fetch_sync_run_success_codes_for_session,
     finish_sync_run,
     upsert_index_daily_metrics,
 )
@@ -35,6 +39,9 @@ from scheduled_tasks.market.ashare_trading_day import shanghai_today
 JOB_NAME = "sync_index_levels"
 SUMMARY_PATH = Path("artifacts/sync_index_levels_summary.json")
 DEFAULT_LOOKBACK_DAYS = 45
+# 中证官网偶发命中未同步完成的旧缓存节点，遇到未覆盖当天收盘时短暂退避重拉
+STALE_CSINDEX_RETRIES = 2
+STALE_CSINDEX_RETRY_BASE_SEC = 2.0
 # A 股交易日收盘后必须覆盖当天日期的后缀；港股/美股/离岸汇率休市日与收盘时区不同，不强求上海当日
 ASHARE_INDEX_SUFFIXES = frozenset({"SH", "SZ", "CSI"})
 
@@ -86,6 +93,7 @@ class SyncSummary:
     status: str = "running"
     run_id: int | None = None
     success_codes: list[str] = field(default_factory=list)
+    skipped_codes: list[str] = field(default_factory=list)
     failure_codes: list[str] = field(default_factory=list)
     errors: list[dict[str, str]] = field(default_factory=list)
     row_counts: dict[str, int] = field(default_factory=dict)
@@ -97,6 +105,7 @@ class SyncSummary:
             "status": self.status,
             "run_id": self.run_id,
             "success_codes": self.success_codes,
+            "skipped_codes": self.skipped_codes,
             "failure_codes": self.failure_codes,
             "errors": self.errors,
             "row_counts": self.row_counts,
@@ -172,19 +181,86 @@ def fetch_closes(
     raise RuntimeError(f"unknown price source {source} for {index_code}")
 
 
+def _fetch_closes_with_stale_retry(
+    index_code: str,
+    source: str,
+    *,
+    start: date,
+    end: date,
+    session_day: date,
+    require_session_date: bool,
+    stale_retries: int,
+    retry_base_sec: float,
+    sleep_fn: Callable[[float], None],
+) -> list[dict[str, Any]]:
+    rows = fetch_closes(index_code, source, start=start, end=end)
+    if (
+        not require_session_date
+        or source != "csindex"
+        or not is_ashare_index(index_code)
+        or covers_session(rows, session_day)
+    ):
+        return rows
+    for attempt in range(1, max(stale_retries, 0) + 1):
+        sleep_fn(retry_base_sec * attempt)
+        try:
+            refreshed = fetch_closes(index_code, source, start=start, end=end)
+        except Exception:  # noqa: BLE001 — 重拉失败保留已拉到的行，交给后续未覆盖判断
+            break
+        rows = refreshed
+        if covers_session(rows, session_day):
+            break
+    return rows
+
+
 def sync_all_index_levels(
     conn: Any,
     *,
     today: date | None = None,
     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
     require_session_date: bool = True,
+    skip_existing: bool | None = None,
+    stale_csindex_retries: int = STALE_CSINDEX_RETRIES,
+    stale_retry_base_sec: float = STALE_CSINDEX_RETRY_BASE_SEC,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> SyncSummary:
     summary = SyncSummary()
     session_day = today or shanghai_today()
     start, end = _window(session_day, lookback_days)
+    # 定时重跑（带 SESSION_DATE）时默认跳过当天已由本任务同步成功的指数，手点不填日期则全量刷新
+    should_skip_existing = require_session_date if skip_existing is None else skip_existing
+    existing_sources: dict[str, str] = {}
+    prior_success_codes: set[str] = set()
+    if should_skip_existing:
+        all_codes = tuple(spec[0] for spec in INDEX_LEVEL_SPECS)
+        existing_sources = fetch_index_daily_price_sources_on_date(conn, all_codes, session_day)
+        prior_success_codes = fetch_sync_run_success_codes_for_session(conn, JOB_NAME, session_day)
+
     for index_code, name, category, source in INDEX_LEVEL_SPECS:
+        # 必须匹配本任务的 price_source，避免把估值任务先写的 000300.SH(hongsehuojian) 误判为已齐
+        already_has_today_close = existing_sources.get(index_code) == source
+        already_synced_non_ashare = (
+            not is_ashare_index(index_code) and index_code in prior_success_codes
+        )
+        if should_skip_existing and (already_has_today_close or already_synced_non_ashare):
+            summary.skipped_codes.append(index_code)
+            summary.success_codes.append(index_code)
+            if already_has_today_close:
+                summary.latest_trade_dates[index_code] = session_day.isoformat()
+            continue
+
         try:
-            rows = fetch_closes(index_code, source, start=start, end=end)
+            rows = _fetch_closes_with_stale_retry(
+                index_code,
+                source,
+                start=start,
+                end=end,
+                session_day=session_day,
+                require_session_date=require_session_date,
+                stale_retries=stale_csindex_retries,
+                retry_base_sec=stale_retry_base_sec,
+                sleep_fn=sleep_fn,
+            )
             ensure_index_row(conn, code=index_code, name=name, category=category)
             written = upsert_index_daily_metrics(conn, rows)
             conn.commit()
@@ -301,7 +377,9 @@ def main(_argv: list[str] | None = None) -> int:
     summary = run()
     print(
         f"{JOB_NAME} status={summary.status} "
-        f"success={len(summary.success_codes)} failed={len(summary.failure_codes)}"
+        f"success={len(summary.success_codes)} "
+        f"skipped={len(summary.skipped_codes)} "
+        f"failed={len(summary.failure_codes)}"
     )
     return 0 if summary.status == "success" else 1
 

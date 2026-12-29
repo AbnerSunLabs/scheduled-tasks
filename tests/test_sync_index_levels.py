@@ -146,6 +146,14 @@ def test_sync_writes_close_only_and_keeps_valuation_null(monkeypatch: pytest.Mon
         fake_eastmoney,
     )
     monkeypatch.setattr("scheduled_tasks.jobs.sync_index_levels.ensure_index_row", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_price_sources_on_date",
+        lambda *_a, **_k: {},
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_sync_run_success_codes_for_session",
+        lambda *_a, **_k: set(),
+    )
 
     class Conn:
         def commit(self) -> None:
@@ -226,6 +234,14 @@ def test_sync_marks_stale_ashare_index_failed_but_allows_overseas_lag(
         lambda *_a, **_k: None,
     )
     monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_price_sources_on_date",
+        lambda *_a, **_k: {},
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_sync_run_success_codes_for_session",
+        lambda *_a, **_k: set(),
+    )
+    monkeypatch.setattr(
         "scheduled_tasks.jobs.sync_index_levels.upsert_index_daily_metrics",
         lambda _conn, rows: len(rows),
     )
@@ -242,6 +258,7 @@ def test_sync_marks_stale_ashare_index_failed_but_allows_overseas_lag(
         today=date(2026, 10, 20),
         lookback_days=10,
         require_session_date=True,
+        sleep_fn=lambda _sec: None,
     )
     assert summary.status == "partial"
     assert summary.failure_codes == ["000905.SH"]
@@ -268,3 +285,158 @@ def test_db_index_dispatch_alarm_checks_all_ashare_indices() -> None:
         assert match is not None, f"missing expected_codes in {filename}"
         sql_codes = tuple(re.findall(r"'([^']+)'", match.group(1)))
         assert sql_codes == ASHARE_INDEX_CODES, f"{filename} drifted from ASHARE_INDEX_CODES"
+
+
+def test_retry_run_skips_already_synced_indices_and_refreshes_hongsehuojian_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """定时重跑跳过当天已有同源收盘的指数与同日已成功非 A 股指数，但不能跳过估值写的 000300.SH。"""
+    fetched: list[str] = []
+
+    def fake_csi(index_code: str, *, start: date, end: date) -> list[dict]:
+        del start, end
+        fetched.append(index_code)
+        return [{"trade_date": "2026-12-28", "close": 5897.71}]
+
+    def fake_eastmoney(index_code: str, *, start: date, end: date) -> list[dict]:
+        del start, end
+        fetched.append(index_code)
+        raise AssertionError(f"already synced eastmoney index should be skipped: {index_code}")
+
+    def fake_usdcnh(*, start: date, end: date) -> list[dict]:
+        del start, end
+        fetched.append("USDCNH.OTH")
+        raise AssertionError("already synced USDCNH.OTH should be skipped")
+
+    # 模拟 19:30 首轮已同步 19 只（只缺 000852.SH），且 000300.SH 库里仍是估值任务的 hongsehuojian
+    existing = {
+        "000905.SH": "csindex",
+        "000510.SH": "csindex",
+        "000922.SH": "csindex",
+        "399989.SZ": "csindex",
+        "000991.SH": "csindex",
+        "000990.SH": "csindex",
+        "000942.SH": "csindex",
+        "000815.SH": "csindex",
+        "399971.SZ": "csindex",
+        "000993.SH": "csindex",
+        "399975.SZ": "csindex",
+        "930955.CSI": "csindex",
+        "399006.SZ": "eastmoney",
+        "399606.SZ": "eastmoney",
+        "HSI.HI": "eastmoney",
+        "HSHCI.HI": "eastmoney",
+        "000300.SH": "hongsehuojian",
+    }
+    prior_success = {"SPX.OTH", "USDCNH.OTH", "HSI.HI", "HSHCI.HI"}
+
+    monkeypatch.setattr("scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_bars", fake_csi)
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_eastmoney_index_closes",
+        fake_eastmoney,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_usdcnh_daily_closes",
+        fake_usdcnh,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_price_sources_on_date",
+        lambda *_a, **_k: existing,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_sync_run_success_codes_for_session",
+        lambda *_a, **_k: prior_success,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.ensure_index_row",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.upsert_index_daily_metrics",
+        lambda _conn, rows: len(rows),
+    )
+
+    class Conn:
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    summary = sync_all_index_levels(
+        Conn(),
+        today=date(2026, 12, 28),
+        lookback_days=10,
+        require_session_date=True,
+    )
+    assert summary.status == "success"
+    assert fetched == ["000300.SH", "000852.SH"]
+    assert len(summary.success_codes) == 20
+    assert len(summary.skipped_codes) == 18
+    assert "000852.SH" not in summary.skipped_codes
+    assert "000300.SH" not in summary.skipped_codes
+
+
+def test_stale_csindex_retries_and_recovers_within_same_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """中证官网首次命旧缓存（停在 12-24）时，短退避重拉命中新节点应直接成功。"""
+    calls = {"000852.SH": 0}
+    sleeps: list[float] = []
+
+    def fake_csi(index_code: str, *, start: date, end: date) -> list[dict]:
+        del start, end
+        if index_code == "000852.SH":
+            calls["000852.SH"] += 1
+            if calls["000852.SH"] == 1:
+                return [{"trade_date": "2026-12-24", "close": 6064.37}]
+            return [
+                {"trade_date": "2026-12-24", "close": 6064.37},
+                {"trade_date": "2026-12-28", "close": 5897.71},
+            ]
+        return [{"trade_date": "2026-12-28", "close": 3899.96}]
+
+    monkeypatch.setattr("scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_bars", fake_csi)
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_eastmoney_index_closes",
+        lambda _code, **_k: [{"trade_date": date(2026, 12, 28), "close": 2300.0}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_usdcnh_daily_closes",
+        lambda **_k: [{"trade_date": "2026-12-25", "close": 7.0}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_price_sources_on_date",
+        lambda *_a, **_k: {},
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_sync_run_success_codes_for_session",
+        lambda *_a, **_k: set(),
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.ensure_index_row",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.upsert_index_daily_metrics",
+        lambda _conn, rows: len(rows),
+    )
+
+    class Conn:
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    summary = sync_all_index_levels(
+        Conn(),
+        today=date(2026, 12, 28),
+        lookback_days=10,
+        require_session_date=True,
+        sleep_fn=sleeps.append,
+    )
+    assert summary.status == "success"
+    assert calls["000852.SH"] == 2
+    assert sleeps == [2.0]
+    assert summary.latest_trade_dates["000852.SH"] == "2026-12-28"

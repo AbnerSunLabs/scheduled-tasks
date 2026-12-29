@@ -47,6 +47,7 @@ jobs:
       cal_date: ${{ steps.gate.outputs.cal_date }}
       calendar_error: ${{ steps.gate.outputs.error }}
       calendar_source: ${{ steps.gate.outputs.source }}
+      should_notify: ${{ steps.alert_gate.outputs.should_notify }}
 
     steps:
       - name: Checkout code
@@ -79,6 +80,7 @@ jobs:
           date: ${{ inputs.session_date }}
 
       - name: Sync ETF kline
+        id: sync_job
         if: steps.gate.outputs.should_run == 'true'
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -140,9 +142,32 @@ jobs:
           path: artifacts/sync_etf_kline_summary.json
           if-no-files-found: warn
 
+      - name: Evaluate Bark alert gate
+        id: alert_gate
+        if: failure() && steps.sync_job.outcome == 'failure'
+        env:
+          SESSION_DATE: ${{ inputs.session_date }}
+          SYNC_MODE: ${{ inputs.mode }}
+          INPUT_CODES: ${{ inputs.codes }}
+          INPUT_FORCE: ${{ inputs.force }}
+          BACKFILL_PREV_DAY: ${{ inputs.backfill_prev_day }}
+        run: |
+          args=(
+            --job sync_etf_kline
+            --summary-path artifacts/sync_etf_kline_summary.json
+            --session-date "${SESSION_DATE:-}"
+            --mode "${SYNC_MODE:-}"
+            --codes "${INPUT_CODES:-}"
+            --github-output
+          )
+          if [ "${INPUT_FORCE:-false}" = "true" ] || [ "${BACKFILL_PREV_DAY:-false}" = "true" ]; then
+            args+=(--manual)
+          fi
+          python -m scheduled_tasks.alert_gate "${args[@]}"
+
   notify-bark:
     needs: sync-etf
-    if: failure()
+    if: failure() && needs.sync-etf.outputs.should_notify != 'false'
     runs-on: ubuntu-latest
     steps:
       - name: Download summary artifact

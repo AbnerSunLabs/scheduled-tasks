@@ -24,6 +24,8 @@ from typing import Any
 
 import certifi
 
+from scheduled_tasks.http_retry import retry_transient_http
+
 PRICE_SOURCE = "csindex"
 VALUATION_SOURCE = "csindex"
 DEFAULT_BASE = "https://www.csindex.com.cn"
@@ -57,17 +59,22 @@ def _ssl_context() -> ssl.SSLContext:
 
 
 def _http_get_json(url: str, *, timeout: float = 60.0) -> dict[str, Any]:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/json",
-            "User-Agent": USER_AGENT,
-            "Referer": "https://www.csindex.com.cn/",
-        },
-        method="GET",
-    )
-    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    def _do() -> dict[str, Any]:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "User-Agent": USER_AGENT,
+                "Referer": "https://www.csindex.com.cn/",
+                # 每次重试重新建连，避开长连接复用导致粘滞到旧缓存或半关闭节点
+                "Connection": "close",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    return retry_transient_http(_do)
 
 
 def _num(value: Any) -> float | None:

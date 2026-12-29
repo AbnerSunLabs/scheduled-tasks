@@ -317,13 +317,53 @@ def test_the_parser_ignores_comments_and_reads_equivalent_spellings() -> None:
 
 
 def test_every_sync_workflow_has_failure_bark_notification() -> None:
-    """全部 7 个定时工作流失败时都必须走 Bark 推送。"""
+    """全部 7 个定时工作流失败时都必须走 Bark 推送，且 6 个多档定时工作流接入末档告警闸门。"""
     workflows_dir = Path(__file__).parent.parent / ".github/workflows"
     workflows = sorted(workflows_dir.glob("sync-*.yml"))
     assert len(workflows) == 7
+    scheduled_workflows = {
+        "sync-etf-kline.yml",
+        "sync-fund-nav.yml",
+        "sync-index-levels.yml",
+        "sync-index-top-holdings.yml",
+        "sync-index-valuation.yml",
+        "sync-xian-real-estate.yml",
+    }
     for wf in workflows:
         text = wf.read_text(encoding="utf-8")
         assert "notify-bark:" in text, f"{wf.name} 缺少 notify-bark"
         assert "if: failure()" in text, f"{wf.name} 的 notify-bark 未限定 if: failure()"
         assert "BARK_KEY" in text, f"{wf.name} 未读取 BARK_KEY"
         assert "https://api.day.app/push" in text, f"{wf.name} 未调用 Bark 推送接口"
+        if wf.name in scheduled_workflows:
+            assert "scheduled_tasks.alert_gate" in text, f"{wf.name} 未接入末档告警闸门"
+            assert "outputs.should_notify != 'false'" in text, (
+                f"{wf.name} 的 notify-bark 未按 should_notify != 'false' 过滤中间档"
+            )
+
+
+def test_alert_gate_last_slots_match_deployed_alarms() -> None:
+    """末档告警闸门的时点与星期必须与 DEPLOYED_ALARMS 的最晚一档严格一致。"""
+    from scheduled_tasks.alert_gate import LAST_ALARM_SLOTS, SUNDAY, WORKDAYS
+
+    by_function: dict[str, list[tuple[int, str]]] = {}
+    for _name, (cron, function) in DEPLOYED_ALARMS.items():
+        _clock, weekday = shanghai_slot(cron)
+        by_function.setdefault(function, []).append((shanghai_minutes(cron), weekday))
+
+    gate_by_function = {rule.dispatch_function: rule for rule in LAST_ALARM_SLOTS.values()}
+    assert set(gate_by_function) == set(by_function), (
+        "alert_gate.LAST_ALARM_SLOTS 与 DEPLOYED_ALARMS 的派发函数集合不一致"
+    )
+    weekday_map = {"1-5": WORKDAYS, "0": SUNDAY}
+    for function, slots in by_function.items():
+        rule = gate_by_function[function]
+        weekdays = {weekday for _mins, weekday in slots}
+        assert len(weekdays) == 1
+        expected_weekdays = weekday_map[next(iter(weekdays))]
+        assert rule.weekdays == expected_weekdays, f"{function} 星期不一致"
+        latest_minutes = max(mins for mins, _weekday in slots)
+        assert rule.last_hour * 60 + rule.last_minute == latest_minutes, (
+            f"{function} 最后一档时间漂移：gate={rule.last_hour:02d}:{rule.last_minute:02d} "
+            f"alarms={clock(latest_minutes)}"
+        )

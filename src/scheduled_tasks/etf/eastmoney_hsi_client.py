@@ -21,6 +21,8 @@ from zoneinfo import ZoneInfo
 
 import certifi
 
+from scheduled_tasks.http_retry import retry_transient_http
+
 PRICE_SOURCE = "eastmoney"
 DEFAULT_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 HK = ZoneInfo("Asia/Hong_Kong")
@@ -43,12 +45,24 @@ def _ssl_context() -> ssl.SSLContext:
 
 
 def _http_get_json(url: str, *, timeout: float = 60.0) -> dict[str, Any]:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT}, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    if not isinstance(payload, dict):
-        raise RuntimeError("eastmoney HSI kline was not an object")
-    return payload
+    def _do() -> dict[str, Any]:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/json, */*",
+                "User-Agent": USER_AGENT,
+                "Referer": "https://quote.eastmoney.com/",
+                "Connection": "close",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise RuntimeError("eastmoney HSI kline was not an object")
+        return payload
+
+    return retry_transient_http(_do)
 
 
 def parse_hsi_klines(payload: dict[str, Any]) -> list[dict[str, Any]]:

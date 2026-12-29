@@ -21,6 +21,7 @@ jobs:
       should_run: ${{ steps.gate.outputs.should_run }}
       is_trading_day: ${{ steps.gate.outputs.is_trading_day }}
       calendar_error: ${{ steps.gate.outputs.error }}
+      should_notify: ${{ steps.alert_gate.outputs.should_notify }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -51,6 +52,7 @@ jobs:
           date: ${{ inputs.session_date }}
 
       - name: Sync fund unit nav
+        id: sync_job
         if: steps.gate.outputs.should_run == 'true'
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -65,9 +67,21 @@ jobs:
           path: artifacts/sync_fund_nav_summary.json
           if-no-files-found: warn
 
+      - name: Evaluate Bark alert gate
+        id: alert_gate
+        if: failure() && steps.sync_job.outcome == 'failure'
+        env:
+          SESSION_DATE: ${{ inputs.session_date }}
+        run: |
+          python -m scheduled_tasks.alert_gate \
+            --job sync_fund_nav \
+            --summary-path artifacts/sync_fund_nav_summary.json \
+            --session-date "${SESSION_DATE:-}" \
+            --github-output
+
   notify-bark:
     needs: sync-fund-nav
-    if: failure()
+    if: failure() && needs.sync-fund-nav.outputs.should_notify != 'false'
     runs-on: ubuntu-latest
     steps:
       - name: Download summary artifact

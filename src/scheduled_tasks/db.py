@@ -668,6 +668,54 @@ def upsert_index_daily_metrics(
     return len(values)
 
 
+def fetch_index_daily_price_sources_on_date(
+    conn: Connection[dict[str, Any]],
+    codes: Sequence[str],
+    trade_date: date,
+) -> dict[str, str]:
+    """查询指定交易日已有非空收盘的指数及其 price_source（重跑跳过已同步指数）。"""
+    if not codes:
+        return {}
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select index_code, price_source
+            from public.index_daily_metrics
+            where index_code = any(%s)
+              and trade_date = %s
+              and close is not null
+              and price_source is not null
+            """,
+            (list(codes), trade_date),
+        )
+        return {str(row["index_code"]): str(row["price_source"]) for row in cur.fetchall()}
+
+
+def fetch_sync_run_success_codes_for_session(
+    conn: Connection[dict[str, Any]],
+    job_name: str,
+    session_date: date,
+) -> set[str]:
+    """查询同一交易日历（session_date）历史运行记录里已经成功的标的代码并集。"""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select success_codes
+            from public.sync_runs
+            where job_name = %s
+              and status in ('success', 'partial')
+              and meta->>'session_date' = %s
+              and success_codes is not null
+            """,
+            (job_name, session_date.isoformat()),
+        )
+        done: set[str] = set()
+        for row in cur.fetchall():
+            for code in row.get("success_codes") or []:
+                done.add(str(code))
+        return done
+
+
 def replace_index_industry_weights(
     conn: Connection[dict[str, Any]],
     index_code: str,
