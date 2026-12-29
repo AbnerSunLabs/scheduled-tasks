@@ -15,6 +15,11 @@ on:
         description: "触发日期 YYYY-MM-DD（数据库闹钟自动填写，手点运行可留空）"
         required: false
         type: string
+      is_last_slot:
+        description: "是否为当天最后一档定时同步（数据库闹钟自动填写；手点默认 true 立即告警）"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -70,14 +75,12 @@ jobs:
         id: alert_gate
         if: failure() && steps.sync_job.outcome == 'failure'
         env:
-          SESSION_DATE: ${{ inputs.session_date }}
-          SYNC_MODE: ${{ inputs.mode || 'incremental' }}
+          IS_LAST_SLOT: ${{ inputs.is_last_slot }}
         run: |
           python -m scheduled_tasks.alert_gate \
             --job sync_xian_real_estate \
             --summary-path artifacts/sync_xian_real_estate_summary.json \
-            --session-date "${SESSION_DATE:-}" \
-            --mode "${SYNC_MODE:-}" \
+            --is-last-slot "${IS_LAST_SLOT:-true}" \
             --github-output
 
   notify-bark:

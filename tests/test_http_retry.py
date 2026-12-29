@@ -1,16 +1,23 @@
-"""上游行情/净值接口的瞬时网络重试测试。"""
+"""上游行情/净值接口的瞬时网络重试与超时预算测试。"""
 
 from __future__ import annotations
 
 import http.client
 import io
+import ssl
 import urllib.error
 from typing import Any
 
 import pytest
 
-from scheduled_tasks.etf import csindex_client, eastmoney_fund_nav, eastmoney_hsi_client
-from scheduled_tasks.http_retry import retry_transient_http
+from scheduled_tasks.etf import (
+    cnindex_client,
+    csindex_client,
+    eastmoney_fund_nav,
+    eastmoney_hsi_client,
+)
+from scheduled_tasks.http_retry import is_retryable_http_error, retry_transient_http
+from scheduled_tasks.jobs.sync_index_top_holdings import INDEX_HOLDING_SPECS
 
 
 def test_retry_transient_http_recovers_from_remote_disconnected() -> None:
@@ -32,7 +39,7 @@ def test_retry_transient_http_recovers_from_remote_disconnected() -> None:
     assert delays == [1.5, 3.0]
 
 
-def test_retry_transient_http_retries_5xx_and_429_but_not_404() -> None:
+def test_retry_transient_http_retries_5xx_and_429_but_not_404_or_ssl_cert() -> None:
     calls = 0
 
     def rate_limited() -> str:
@@ -55,6 +62,12 @@ def test_retry_transient_http_retries_5xx_and_429_but_not_404() -> None:
     with pytest.raises(urllib.error.HTTPError):
         retry_transient_http(not_found, attempts=3, sleep_fn=lambda _: None)
     assert not_found_calls == 1
+
+    # 证书校验失败与普通本地 OSError 不可重试
+    cert_err = ssl.SSLCertVerificationError("certificate verify failed")
+    assert is_retryable_http_error(cert_err) is False
+    assert is_retryable_http_error(urllib.error.URLError(cert_err)) is False
+    assert is_retryable_http_error(FileNotFoundError("no such file")) is False
 
 
 def test_clients_retry_on_remote_disconnect_and_send_connection_close(
@@ -113,3 +126,24 @@ def test_clients_retry_on_remote_disconnect_and_send_connection_close(
 
     assert all(h.get("connection") == "close" for h in seen_headers)
     assert any(h.get("referer") == "https://quote.eastmoney.com/" for h in seen_headers)
+
+
+def test_top_holdings_worst_case_retry_budget_fits_within_20_minute_timeout() -> None:
+    """14 只中证 + 1 只国证全部满额超时再加 120s 准备时间，仍必须低于工作流 20 分钟时限。"""
+    csindex_count = sum(1 for _code, source in INDEX_HOLDING_SPECS if source == "csindex")
+    cnindex_count = sum(1 for _code, source in INDEX_HOLDING_SPECS if source == "cnindex")
+    backoff_per_symbol = sum(
+        csindex_client.RETRY_BASE_DELAY_SEC * i
+        for i in range(1, csindex_client.RETRY_ATTEMPTS)
+    )
+    worst_csindex_per_symbol = (
+        csindex_client.REQUEST_TIMEOUT_SEC * csindex_client.RETRY_ATTEMPTS + backoff_per_symbol
+    )
+    total_worst_sec = (
+        csindex_count * worst_csindex_per_symbol
+        + cnindex_count * cnindex_client.REQUEST_TIMEOUT_SEC
+        + 120
+    )
+    assert total_worst_sec <= 20 * 60, (
+        f"前十大持仓最坏耗时 {total_worst_sec:.0f}s 超过 20 分钟工作流时限"
+    )

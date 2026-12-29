@@ -317,7 +317,7 @@ def test_the_parser_ignores_comments_and_reads_equivalent_spellings() -> None:
 
 
 def test_every_sync_workflow_has_failure_bark_notification() -> None:
-    """全部 7 个定时工作流失败时都必须走 Bark 推送，且 6 个多档定时工作流接入末档告警闸门。"""
+    """全部 7 个定时工作流失败时都必须走 Bark 推送，且 6 个多档定时工作流接入显式末档闸门。"""
     workflows_dir = Path(__file__).parent.parent / ".github/workflows"
     workflows = sorted(workflows_dir.glob("sync-*.yml"))
     assert len(workflows) == 7
@@ -336,34 +336,45 @@ def test_every_sync_workflow_has_failure_bark_notification() -> None:
         assert "BARK_KEY" in text, f"{wf.name} 未读取 BARK_KEY"
         assert "https://api.day.app/push" in text, f"{wf.name} 未调用 Bark 推送接口"
         if wf.name in scheduled_workflows:
+            assert "is_last_slot:" in text, f"{wf.name} 缺少 is_last_slot 输入声明"
             assert "scheduled_tasks.alert_gate" in text, f"{wf.name} 未接入末档告警闸门"
+            assert '--is-last-slot "${IS_LAST_SLOT:-true}"' in text, (
+                f"{wf.name} 未向 alert_gate 传入 IS_LAST_SLOT（默认 true）"
+            )
             assert "outputs.should_notify != 'false'" in text, (
                 f"{wf.name} 的 notify-bark 未按 should_notify != 'false' 过滤中间档"
             )
 
 
-def test_alert_gate_last_slots_match_deployed_alarms() -> None:
-    """末档告警闸门的时点与星期必须与 DEPLOYED_ALARMS 的最晚一档严格一致。"""
-    from scheduled_tasks.alert_gate import LAST_ALARM_SLOTS, SUNDAY, WORKDAYS
+def test_db_dispatch_migration_last_slot_cutoffs_match_deployed_alarms() -> None:
+    """数据库派发函数的 is_last_slot 阈值必须与 DEPLOYED_ALARMS 最晚档减 5 分钟一致。"""
+    migration = MIGRATIONS / "20261229_alert_gate_and_index_dispatch.sql"
+    sql = strip_sql_comments(migration.read_text(encoding="utf-8"))
 
-    by_function: dict[str, list[tuple[int, str]]] = {}
+    by_function: dict[str, list[int]] = {}
     for _name, (cron, function) in DEPLOYED_ALARMS.items():
-        _clock, weekday = shanghai_slot(cron)
-        by_function.setdefault(function, []).append((shanghai_minutes(cron), weekday))
+        by_function.setdefault(function, []).append(shanghai_minutes(cron))
 
-    gate_by_function = {rule.dispatch_function: rule for rule in LAST_ALARM_SLOTS.values()}
-    assert set(gate_by_function) == set(by_function), (
-        "alert_gate.LAST_ALARM_SLOTS 与 DEPLOYED_ALARMS 的派发函数集合不一致"
+    fn_pattern = re.compile(
+        r"create\s+or\s+replace\s+function\s+private\.(\w+)\s*\(\)(.*?)\$\$;",
+        re.S | re.I,
     )
-    weekday_map = {"1-5": WORKDAYS, "0": SUNDAY}
-    for function, slots in by_function.items():
-        rule = gate_by_function[function]
-        weekdays = {weekday for _mins, weekday in slots}
-        assert len(weekdays) == 1
-        expected_weekdays = weekday_map[next(iter(weekdays))]
-        assert rule.weekdays == expected_weekdays, f"{function} 星期不一致"
-        latest_minutes = max(mins for mins, _weekday in slots)
-        assert rule.last_hour * 60 + rule.last_minute == latest_minutes, (
-            f"{function} 最后一档时间漂移：gate={rule.last_hour:02d}:{rule.last_minute:02d} "
-            f"alarms={clock(latest_minutes)}"
+    bodies = {m.group(1): m.group(2) for m in fn_pattern.finditer(sql)}
+    assert set(bodies) == set(by_function), (
+        f"迁移中的派发函数与 DEPLOYED_ALARMS 不一致：diff={set(bodies) ^ set(by_function)}"
+    )
+
+    cutoff_pattern = re.compile(
+        r"is_last_slot\s*:=\s*shanghai_now::time\s*>=\s*time\s*'(\d{2}):(\d{2})'"
+    )
+    for function, slot_minutes in by_function.items():
+        body = bodies[function]
+        assert "'is_last_slot'" in body, f"{function} 未向 workflow_dispatch 传入 is_last_slot"
+        match = cutoff_pattern.search(body)
+        assert match is not None, f"{function} 缺少末档时刻阈值判断"
+        cutoff_minutes = int(match.group(1)) * 60 + int(match.group(2))
+        expected_cutoff = max(slot_minutes) - 5
+        assert cutoff_minutes == expected_cutoff, (
+            f"{function} 末档阈值漂移：SQL={clock(cutoff_minutes)} "
+            f"期望={clock(expected_cutoff)}（最晚档 {clock(max(slot_minutes))} 减 5 分钟）"
         )

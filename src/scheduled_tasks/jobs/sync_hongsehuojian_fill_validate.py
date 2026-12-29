@@ -524,7 +524,7 @@ def run(
         summary.failure_count = 1
         summary.status = "failed"
         summary.error_summary.append(
-            {"error": str(exc), "traceback": traceback.format_exc()[-2000:]}
+            {"error": str(exc), "traceback": traceback.format_exc()[-2000:], "fatal": True}
         )
         if run_id is not None:
             try:

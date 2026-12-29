@@ -30,6 +30,11 @@ on:
         required: false
         type: boolean
         default: false
+      is_last_slot:
+        description: "是否为当天最后一档定时同步（数据库闹钟自动填写；手点默认 true 立即告警）"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -146,24 +151,13 @@ jobs:
         id: alert_gate
         if: failure() && steps.sync_job.outcome == 'failure'
         env:
-          SESSION_DATE: ${{ inputs.session_date }}
-          SYNC_MODE: ${{ inputs.mode }}
-          INPUT_CODES: ${{ inputs.codes }}
-          INPUT_FORCE: ${{ inputs.force }}
-          BACKFILL_PREV_DAY: ${{ inputs.backfill_prev_day }}
+          IS_LAST_SLOT: ${{ inputs.is_last_slot }}
         run: |
-          args=(
-            --job sync_etf_kline
-            --summary-path artifacts/sync_etf_kline_summary.json
-            --session-date "${SESSION_DATE:-}"
-            --mode "${SYNC_MODE:-}"
-            --codes "${INPUT_CODES:-}"
+          python -m scheduled_tasks.alert_gate \
+            --job sync_etf_kline \
+            --summary-path artifacts/sync_etf_kline_summary.json \
+            --is-last-slot "${IS_LAST_SLOT:-true}" \
             --github-output
-          )
-          if [ "${INPUT_FORCE:-false}" = "true" ] || [ "${BACKFILL_PREV_DAY:-false}" = "true" ]; then
-            args+=(--manual)
-          fi
-          python -m scheduled_tasks.alert_gate "${args[@]}"
 
   notify-bark:
     needs: sync-etf

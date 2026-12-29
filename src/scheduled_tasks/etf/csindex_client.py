@@ -24,12 +24,20 @@ from typing import Any
 
 import certifi
 
-from scheduled_tasks.http_retry import retry_transient_http
+from scheduled_tasks.http_retry import (
+    DEFAULT_RETRY_ATTEMPTS,
+    DEFAULT_RETRY_BASE_DELAY_SEC,
+    retry_transient_http,
+)
 
 PRICE_SOURCE = "csindex"
 VALUATION_SOURCE = "csindex"
 DEFAULT_BASE = "https://www.csindex.com.cn"
 USER_AGENT = "scheduled-tasks-csindex/1.0"
+# 与前十大持仓 20 分钟总超时对齐：14 只中证最坏 14 * (20*3 + 3) = 882s，留足余量
+REQUEST_TIMEOUT_SEC = 20.0
+RETRY_ATTEMPTS = DEFAULT_RETRY_ATTEMPTS
+RETRY_BASE_DELAY_SEC = DEFAULT_RETRY_BASE_DELAY_SEC
 
 
 def to_csindex_code(index_code: str) -> str:
@@ -58,7 +66,7 @@ def _ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=certifi.where())
 
 
-def _http_get_json(url: str, *, timeout: float = 60.0) -> dict[str, Any]:
+def _http_get_json(url: str, *, timeout: float = REQUEST_TIMEOUT_SEC) -> dict[str, Any]:
     def _do() -> dict[str, Any]:
         req = urllib.request.Request(
             url,
@@ -74,7 +82,11 @@ def _http_get_json(url: str, *, timeout: float = 60.0) -> dict[str, Any]:
         with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    return retry_transient_http(_do)
+    return retry_transient_http(
+        _do,
+        attempts=RETRY_ATTEMPTS,
+        base_delay_sec=RETRY_BASE_DELAY_SEC,
+    )
 
 
 def _num(value: Any) -> float | None:

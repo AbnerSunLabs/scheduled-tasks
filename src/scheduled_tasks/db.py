@@ -696,7 +696,10 @@ def fetch_sync_run_success_codes_for_session(
     job_name: str,
     session_date: date,
 ) -> set[str]:
-    """查询同一交易日历（session_date）历史运行记录里已经成功的标的代码并集。"""
+    """查询同一 session_date 定时收盘后运行记录（require_session_date=true）里成功过的代码并集。
+
+    必须过滤 require_session_date=true，避免盘中手点运行（港股未收盘仅写历史价）屏蔽晚间定时同步。
+    """
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -705,6 +708,7 @@ def fetch_sync_run_success_codes_for_session(
             where job_name = %s
               and status in ('success', 'partial')
               and meta->>'session_date' = %s
+              and coalesce((meta->>'require_session_date')::boolean, false) is true
               and success_codes is not null
             """,
             (job_name, session_date.isoformat()),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -440,3 +441,149 @@ def test_stale_csindex_retries_and_recovers_within_same_run(
     assert calls["000852.SH"] == 2
     assert sleeps == [2.0]
     assert summary.latest_trade_dates["000852.SH"] == "2026-12-28"
+
+
+def test_stale_csindex_retries_across_empty_response_and_transient_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """中证首次返回空列表，或首轮旧缓存后第一次重拉断连、第二次恢复，均必须用完重拉次数。"""
+    import http.client
+
+    calls = {"000852.SH": 0, "000300.SH": 0}
+    sleeps: list[float] = []
+
+    def fake_csi(index_code: str, *, start: date, end: date) -> list[dict]:
+        del start, end
+        if index_code == "000852.SH":
+            calls["000852.SH"] += 1
+            if calls["000852.SH"] == 1:
+                return []  # HTTP 200 但 data 为空
+            return [{"trade_date": "2026-12-28", "close": 5897.71}]
+        if index_code == "000300.SH":
+            calls["000300.SH"] += 1
+            if calls["000300.SH"] == 1:
+                return [{"trade_date": "2026-12-24", "close": 3929.50}]
+            if calls["000300.SH"] == 2:
+                raise http.client.RemoteDisconnected("transient drop")
+            return [{"trade_date": "2026-12-28", "close": 3899.96}]
+        return [{"trade_date": "2026-12-28", "close": 6800.0}]
+
+    monkeypatch.setattr("scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_bars", fake_csi)
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_eastmoney_index_closes",
+        lambda _code, **_k: [{"trade_date": date(2026, 12, 28), "close": 2300.0}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_usdcnh_daily_closes",
+        lambda **_k: [{"trade_date": "2026-12-25", "close": 7.0}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_price_sources_on_date",
+        lambda *_a, **_k: {},
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_sync_run_success_codes_for_session",
+        lambda *_a, **_k: set(),
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.ensure_index_row",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.upsert_index_daily_metrics",
+        lambda _conn, rows: len(rows),
+    )
+
+    class Conn:
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    summary = sync_all_index_levels(
+        Conn(),
+        today=date(2026, 12, 28),
+        lookback_days=10,
+        require_session_date=True,
+        sleep_fn=sleeps.append,
+    )
+    assert summary.status == "success"
+    assert calls["000852.SH"] == 2
+    assert calls["000300.SH"] == 3
+    assert sleeps == [2.0, 4.0, 2.0]
+
+
+def test_fetch_sync_run_success_codes_filters_require_session_date_only() -> None:
+    """盘中手点运行（require_session_date=false）不得计入晚间定时跳重。"""
+    from scheduled_tasks.db import fetch_sync_run_success_codes_for_session
+
+    executed_sql: list[str] = []
+
+    class FakeCur:
+        def execute(self, sql: str, _params: Any) -> None:
+            executed_sql.append(sql)
+
+        def fetchall(self) -> list[dict]:
+            return [{"success_codes": ["SPX.OTH", "USDCNH.OTH"]}]
+
+        def __enter__(self) -> FakeCur:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    class FakeConn:
+        def cursor(self) -> FakeCur:
+            return FakeCur()
+
+    codes = fetch_sync_run_success_codes_for_session(
+        FakeConn(), "sync_index_levels", date(2026, 12, 28)
+    )
+    assert codes == {"SPX.OTH", "USDCNH.OTH"}
+    assert "require_session_date" in executed_sql[0]
+
+
+def test_latest_index_dispatch_migration_matches_all_index_level_specs() -> None:
+    """20261229 派发判停必须与 INDEX_LEVEL_SPECS 全部 20 只标的及其数据源一致。"""
+    from scheduled_tasks.jobs.sync_index_levels import INDEX_LEVEL_SPECS, is_ashare_index
+
+    migration = (
+        Path(__file__).resolve().parents[1]
+        / "src/scheduled_tasks/models/migrations/20261229_alert_gate_and_index_dispatch.sql"
+    )
+    sql = migration.read_text(encoding="utf-8")
+    fn_match = re.search(
+        r"create\s+or\s+replace\s+function\s+private\.dispatch_index_level_sync\(\)(.*?)\$\$;",
+        sql,
+        re.S | re.I,
+    )
+    assert fn_match is not None
+    body = fn_match.group(1)
+
+    csi_match = re.search(r"csindex_ashare_codes.*?array\[([^\]]+)\]", body, re.S)
+    em_match = re.search(r"eastmoney_ashare_codes.*?array\[([^\]]+)\]", body, re.S)
+    non_match = re.search(r"non_ashare_specs.*?array\[(.*?)\];", body, re.S)
+    assert csi_match and em_match and non_match
+
+    sql_csi = tuple(re.findall(r"'([^']+)'", csi_match.group(1)))
+    sql_em = tuple(re.findall(r"'([^']+)'", em_match.group(1)))
+    sql_non = tuple(re.findall(r"array\['([^']+)',\s*'([^']+)'\]", non_match.group(1)))
+
+    expected_csi = tuple(
+        code for code, _, _, src in INDEX_LEVEL_SPECS if is_ashare_index(code) and src == "csindex"
+    )
+    expected_em = tuple(
+        code
+        for code, _, _, src in INDEX_LEVEL_SPECS
+        if is_ashare_index(code) and src == "eastmoney"
+    )
+    expected_non = tuple(
+        (code, src) for code, _, _, src in INDEX_LEVEL_SPECS if not is_ashare_index(code)
+    )
+    assert sql_csi == expected_csi
+    assert sql_em == expected_em
+    assert sql_non == expected_non
+    assert "price_source = 'csindex'" in body
+    assert "price_source = 'eastmoney'" in body
+    assert "require_session_date" in body

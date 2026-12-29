@@ -34,6 +34,7 @@ from scheduled_tasks.etf.sina_forex_client import (
 from scheduled_tasks.etf.sina_forex_client import (
     fetch_usdcnh_daily_closes,
 )
+from scheduled_tasks.http_retry import is_retryable_http_error
 from scheduled_tasks.market.ashare_trading_day import shanghai_today
 
 JOB_NAME = "sync_index_levels"
@@ -144,6 +145,10 @@ def _close_row(index_code: str, trade_date: str, close: float, source: str) -> d
     }
 
 
+class _EmptyCsindexCloseError(RuntimeError):
+    """中证官网 HTTP 200 但未返回可用收盘（可能命中未同步完成的缓存节点）。"""
+
+
 def fetch_closes(
     index_code: str,
     source: str,
@@ -176,7 +181,7 @@ def fetch_closes(
             if bar.get("close") is not None
         ]
         if not rows:
-            raise RuntimeError(f"csindex returned no close for {index_code}")
+            raise _EmptyCsindexCloseError(f"csindex returned no close for {index_code}")
         return _without_start_placeholder(rows, start)
     raise RuntimeError(f"unknown price source {source} for {index_code}")
 
@@ -193,24 +198,38 @@ def _fetch_closes_with_stale_retry(
     retry_base_sec: float,
     sleep_fn: Callable[[float], None],
 ) -> list[dict[str, Any]]:
-    rows = fetch_closes(index_code, source, start=start, end=end)
-    if (
-        not require_session_date
-        or source != "csindex"
-        or not is_ashare_index(index_code)
-        or covers_session(rows, session_day)
-    ):
-        return rows
-    for attempt in range(1, max(stale_retries, 0) + 1):
-        sleep_fn(retry_base_sec * attempt)
+    allow_stale_retry = (
+        require_session_date and source == "csindex" and is_ashare_index(index_code)
+    )
+    total_attempts = 1 + (max(stale_retries, 0) if allow_stale_retry else 0)
+    last_rows: list[dict[str, Any]] | None = None
+    last_error: BaseException | None = None
+
+    for attempt in range(total_attempts):
         try:
-            refreshed = fetch_closes(index_code, source, start=start, end=end)
-        except Exception:  # noqa: BLE001 — 重拉失败保留已拉到的行，交给后续未覆盖判断
+            rows = fetch_closes(index_code, source, start=start, end=end)
+        except Exception as exc:  # noqa: BLE001
+            retryable = allow_stale_retry and (
+                isinstance(exc, _EmptyCsindexCloseError) or is_retryable_http_error(exc)
+            )
+            if not retryable:
+                raise
+            last_error = exc
+            if attempt + 1 < total_attempts:
+                sleep_fn(retry_base_sec * (attempt + 1))
+                continue
             break
-        rows = refreshed
-        if covers_session(rows, session_day):
-            break
-    return rows
+
+        last_rows = rows
+        if not allow_stale_retry or covers_session(rows, session_day):
+            return rows
+        if attempt + 1 < total_attempts:
+            sleep_fn(retry_base_sec * (attempt + 1))
+
+    if last_rows is not None:
+        return last_rows
+    assert last_error is not None
+    raise last_error
 
 
 def sync_all_index_levels(

@@ -26,6 +26,11 @@ on:
         required: false
         type: string
         default: "000300.SH"
+      is_last_slot:
+        description: "是否为当天最后一档定时同步（数据库闹钟自动填写；手点默认 true 立即告警）"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -104,22 +109,13 @@ jobs:
         id: alert_gate
         if: failure() && steps.sync_job.outcome == 'failure'
         env:
-          SESSION_DATE: ${{ inputs.session_date }}
-          SYNC_MODE: ${{ inputs.mode }}
-          ETF_CODE: ${{ inputs.etf_code }}
-          INDEX_CODE: ${{ inputs.index_code }}
+          IS_LAST_SLOT: ${{ inputs.is_last_slot }}
         run: |
-          args=(
-            --job sync_index_valuation
-            --summary-path artifacts/sync_hongsehuojian_fill_validate_summary.json
-            --session-date "${SESSION_DATE:-}"
-            --mode "${SYNC_MODE:-}"
+          python -m scheduled_tasks.alert_gate \
+            --job sync_index_valuation \
+            --summary-path artifacts/sync_hongsehuojian_fill_validate_summary.json \
+            --is-last-slot "${IS_LAST_SLOT:-true}" \
             --github-output
-          )
-          if [ "${ETF_CODE:-510300}" != "510300" ] || [ "${INDEX_CODE:-000300.SH}" != "000300.SH" ]; then
-            args+=(--manual)
-          fi
-          python -m scheduled_tasks.alert_gate "${args[@]}"
 
   notify-bark:
     needs: sync-index-valuation

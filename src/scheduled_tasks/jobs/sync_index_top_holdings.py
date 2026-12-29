@@ -231,6 +231,7 @@ def sync_index_top_holdings(
                 {
                     "index_code": index_code,
                     "error": "database connection lost; remaining indices were not synced",
+                    "fatal": True,
                 }
             )
             # 已经提交的保留。状态和 finish_sync_run 用同一套，避免文件写 failed、库里却是 partial

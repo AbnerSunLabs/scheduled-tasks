@@ -21,7 +21,11 @@ from zoneinfo import ZoneInfo
 
 import certifi
 
-from scheduled_tasks.http_retry import retry_transient_http
+from scheduled_tasks.http_retry import (
+    DEFAULT_RETRY_ATTEMPTS,
+    DEFAULT_RETRY_BASE_DELAY_SEC,
+    retry_transient_http,
+)
 
 PRICE_SOURCE = "eastmoney"
 DEFAULT_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
@@ -30,6 +34,7 @@ NY = ZoneInfo("America/New_York")
 SH = ZoneInfo("Asia/Shanghai")
 CLOSE_HOUR = 16
 USER_AGENT = "scheduled-tasks-eastmoney-hsi/1.0"
+REQUEST_TIMEOUT_SEC = 20.0
 # secid、收盘时区、收盘钟点。创业板指、创业板R 不在中证官网样本里；标普按美东收盘，不沿用港股。
 INDEX_SESSIONS: dict[str, tuple[str, ZoneInfo, int]] = {
     "HSI.HI": ("100.HSI", HK, CLOSE_HOUR),
@@ -44,7 +49,7 @@ def _ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=certifi.where())
 
 
-def _http_get_json(url: str, *, timeout: float = 60.0) -> dict[str, Any]:
+def _http_get_json(url: str, *, timeout: float = REQUEST_TIMEOUT_SEC) -> dict[str, Any]:
     def _do() -> dict[str, Any]:
         req = urllib.request.Request(
             url,
@@ -62,7 +67,11 @@ def _http_get_json(url: str, *, timeout: float = 60.0) -> dict[str, Any]:
             raise RuntimeError("eastmoney HSI kline was not an object")
         return payload
 
-    return retry_transient_http(_do)
+    return retry_transient_http(
+        _do,
+        attempts=DEFAULT_RETRY_ATTEMPTS,
+        base_delay_sec=DEFAULT_RETRY_BASE_DELAY_SEC,
+    )
 
 
 def parse_hsi_klines(payload: dict[str, Any]) -> list[dict[str, Any]]:

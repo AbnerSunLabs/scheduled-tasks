@@ -7,6 +7,11 @@ on:
         description: "已披露净值的交易日 YYYY-MM-DD。数据库闹钟会写上；手点运行可以留空。"
         required: false
         type: string
+      is_last_slot:
+        description: "是否为当天最后一档定时同步（数据库闹钟自动填写；手点默认 true 立即告警）"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -71,12 +76,12 @@ jobs:
         id: alert_gate
         if: failure() && steps.sync_job.outcome == 'failure'
         env:
-          SESSION_DATE: ${{ inputs.session_date }}
+          IS_LAST_SLOT: ${{ inputs.is_last_slot }}
         run: |
           python -m scheduled_tasks.alert_gate \
             --job sync_fund_nav \
             --summary-path artifacts/sync_fund_nav_summary.json \
-            --session-date "${SESSION_DATE:-}" \
+            --is-last-slot "${IS_LAST_SLOT:-true}" \
             --github-output
 
   notify-bark:

@@ -19,11 +19,16 @@ from zoneinfo import ZoneInfo
 
 import certifi
 
-from scheduled_tasks.http_retry import retry_transient_http
+from scheduled_tasks.http_retry import (
+    DEFAULT_RETRY_ATTEMPTS,
+    DEFAULT_RETRY_BASE_DELAY_SEC,
+    retry_transient_http,
+)
 
 PRICE_SOURCE = "eastmoney"
 SCRIPT_URL = "https://fund.eastmoney.com/pingzhongdata/{code}.js"
 USER_AGENT = "scheduled-tasks-eastmoney-fund-nav/1.0"
+REQUEST_TIMEOUT_SEC = 20.0
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 _TREND = re.compile(r"Data_netWorthTrend\s*=\s*(\[[\s\S]*?\]);")
 
@@ -32,7 +37,7 @@ def _ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=certifi.where())
 
 
-def _http_get_text(url: str, *, timeout: float = 60.0) -> str:
+def _http_get_text(url: str, *, timeout: float = REQUEST_TIMEOUT_SEC) -> str:
     def _do() -> str:
         req = urllib.request.Request(
             url,
@@ -46,7 +51,11 @@ def _http_get_text(url: str, *, timeout: float = 60.0) -> str:
         with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
             return resp.read().decode("utf-8")
 
-    return retry_transient_http(_do)
+    return retry_transient_http(
+        _do,
+        attempts=DEFAULT_RETRY_ATTEMPTS,
+        base_delay_sec=DEFAULT_RETRY_BASE_DELAY_SEC,
+    )
 
 
 def parse_fund_nav_script(script: str, fund_code: str) -> list[dict[str, Any]]:
