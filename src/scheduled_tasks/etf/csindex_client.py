@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import math
 import ssl
 import urllib.parse
 import urllib.request
@@ -98,12 +99,15 @@ def _http_get_json(
 
 
 def _num(value: Any) -> float | None:
-    if value is None or value == "":
+    if value is None or value == "" or isinstance(value, bool):
         return None
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
 
 
 def _int(value: Any) -> int | None:

@@ -89,6 +89,8 @@ def parse_tencent_klines(payload: dict[str, Any], symbol: str) -> list[dict[str,
     for bar in bars:
         if not isinstance(bar, (list, tuple)) or len(bar) < 3:
             continue
+        if isinstance(bar[2], bool):
+            continue
         try:
             trade_date = date.fromisoformat(str(bar[0])[:10])
             close = float(bar[2])

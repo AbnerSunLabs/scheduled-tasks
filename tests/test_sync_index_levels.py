@@ -66,6 +66,23 @@ def test_tencent_kline_parses_close_and_drops_unclosed_session() -> None:
         {"trade_date": date(2026, 10, 27), "close": 7318.07},
         {"trade_date": date(2026, 10, 28), "close": 7378.44},
     ]
+    # 同日尾随布尔值 true 不得被转成 1.0 覆盖正常收盘
+    rows_with_bool = parse_tencent_klines(
+        {
+            "code": 0,
+            "msg": "",
+            "data": {
+                "us.INX": {
+                    "day": [
+                        ["2026-10-27", "7313.680", "7318.070", "7322.540", "7277.360", "100"],
+                        ["2026-10-27", "7313.680", True, "7322.540", "7277.360", "100"],
+                    ]
+                }
+            },
+        },
+        "us.INX",
+    )
+    assert rows_with_bool == [{"trade_date": date(2026, 10, 27), "close": 7318.07}]
     us_morning = datetime(2026, 10, 28, 10, 0, tzinfo=ZoneInfo("America/New_York"))
     ny = ZoneInfo("America/New_York")
     assert drop_unclosed_session(rows, now=us_morning, zone=ny) == rows[:1]
@@ -191,6 +208,95 @@ def test_hongsehuojian_index_closes_reject_non_finite_values_end_to_end(
         fetch_hongsehuojian_index_closes(
             "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_closed
         )
+
+
+def test_csindex_raw_boolean_and_non_finite_close_never_written_in_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """穿透真实中证解析与同步主流程：原始回包中的 bool/Inf/NaN 收盘不得写成 1.0 或入库。"""
+    written: list[dict[str, Any]] = []
+
+    def fake_csindex_http(url: str, **_kwargs: Any) -> dict[str, Any]:
+        if "indexCode=000300" in url:
+            return {
+                "code": "200",
+                "success": True,
+                "data": [
+                    {"tradeDate": "20261229", "close": 3912.01},
+                    {"tradeDate": "20261230", "close": True},
+                    {"tradeDate": "20261230", "close": "Infinity"},
+                    {"tradeDate": "20261230", "close": "NaN"},
+                ],
+            }
+        return {
+            "code": "200",
+            "success": True,
+            "data": [{"tradeDate": "20261230", "close": 6800.0}],
+        }
+
+    monkeypatch.setattr("scheduled_tasks.etf.csindex_client._http_get_json", fake_csindex_http)
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_hongsehuojian_index_closes",
+        lambda _code, **_k: [{"trade_date": date(2026, 12, 30), "close": 2300.0}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_tencent_index_closes",
+        lambda _code, **_k: [{"trade_date": date(2026, 12, 29), "close": 7393.4}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_usdcnh_daily_closes",
+        lambda **_k: [{"trade_date": "2026-12-29", "close": 7.0}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_price_sources_on_date",
+        lambda *_a, **_k: {},
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_sync_run_success_codes_for_session",
+        lambda *_a, **_k: set(),
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.ensure_index_row",
+        lambda *_a, **_k: None,
+    )
+
+    def capture(_conn: Any, rows: list[dict[str, Any]]) -> int:
+        written.extend(rows)
+        return len(rows)
+
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.upsert_index_daily_metrics",
+        capture,
+    )
+
+    class Conn:
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    summary = sync_all_index_levels(
+        Conn(),
+        today=date(2026, 12, 30),
+        lookback_days=10,
+        require_session_date=True,
+        sleep_fn=lambda _s: None,
+    )
+    assert summary.status == "partial"
+    assert summary.failure_codes == ["000300.SH"]
+    hs300_rows = [row for row in written if row["index_code"] == "000300.SH"]
+    assert hs300_rows == [
+        {
+            "index_code": "000300.SH",
+            "trade_date": "2026-12-29",
+            "close": 3912.01,
+            "pe_ttm": None,
+            "pb": None,
+            "price_source": "csindex",
+            "valuation_source": None,
+        }
+    ]
 
 
 def test_drops_close_stamped_on_the_request_start() -> None:
