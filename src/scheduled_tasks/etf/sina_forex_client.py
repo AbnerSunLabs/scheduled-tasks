@@ -49,11 +49,18 @@ def parse_usdcnh_kline(payload: str) -> list[dict[str, Any]]:
             continue
         try:
             trade_date = date.fromisoformat(bits[0])
-            close = float(bits[4])
         except ValueError:
             continue
+        try:
+            close = float(bits[4])
+        except ValueError as exc:
+            raise RuntimeError(
+                f"sina USDCNH kline invalid close on {trade_date.isoformat()}: {bits[4]!r}"
+            ) from exc
         if not math.isfinite(close) or close <= 0:
-            continue
+            raise RuntimeError(
+                f"sina USDCNH kline invalid close on {trade_date.isoformat()}: {bits[4]!r}"
+            )
         rows.append({"trade_date": trade_date.isoformat(), "close": close})
     if not rows:
         raise RuntimeError("sina USDCNH kline parsed no closes")

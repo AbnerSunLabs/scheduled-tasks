@@ -291,11 +291,15 @@ def fetch_closes(
         ]
     if source == SINA_PRICE_SOURCE:
         bars = fetch_usdcnh_daily_closes(start=start, end=end)
-        rows = [
-            _close_row(index_code, str(bar["trade_date"]), close, SINA_PRICE_SOURCE)
-            for bar in bars
-            if (close := _valid_positive_close(bar.get("close"))) is not None
-        ]
+        rows: list[dict[str, Any]] = []
+        for bar in bars:
+            close = _valid_positive_close(bar.get("close"))
+            if close is None:
+                raise RuntimeError(
+                    f"sina returned invalid close for {index_code} on {bar.get('trade_date')}: "
+                    f"{bar.get('close')!r}"
+                )
+            rows.append(_close_row(index_code, str(bar["trade_date"]), close, SINA_PRICE_SOURCE))
         if not rows:
             raise RuntimeError(f"sina returned no valid close for {index_code}")
         return rows
@@ -391,7 +395,7 @@ def sync_all_index_levels(
     start, end = _window(session_day, lookback_days)
     # 定时重跑（带 SESSION_DATE）时默认跳过当天已由本任务同步成功的指数，手点不填日期则全量刷新
     should_skip_existing = require_session_date if skip_existing is None else skip_existing
-    existing_sources: dict[str, str] = {}
+    existing_sources: dict[str, str | None] = {}
     prior_success_codes: set[str] = set()
     if should_skip_existing:
         all_codes = tuple(spec[0] for spec in INDEX_LEVEL_SPECS)
@@ -444,16 +448,21 @@ def sync_all_index_levels(
                 summary.latest_trade_dates[index_code] = max(
                     str(row["trade_date"])[:10] for row in rows
                 )
-            if (
-                require_session_date
-                and is_ashare_index(index_code)
-                and not covers_session(rows, session_day)
-            ):
+            need_today_cover = has_conflicting_today_source or (
+                require_session_date and is_ashare_index(index_code)
+            )
+            if need_today_cover and not covers_session(rows, session_day):
                 summary.failure_codes.append(index_code)
                 err_msg = (
                     f"close for {session_day.isoformat()} is not published yet "
                     f"(latest={summary.latest_trade_dates.get(index_code, 'none')})"
                 )
+                if has_conflicting_today_source:
+                    err_msg = (
+                        f"cannot overwrite conflicting price_source="
+                        f"{existing_sources.get(index_code)!r} on {session_day.isoformat()}: "
+                        f"{err_msg}"
+                    )
                 if last_retry_error is not None:
                     err_msg += f"; last_retry_error={last_retry_error}"
                 summary.errors.append({"index_code": index_code, "error": err_msg})

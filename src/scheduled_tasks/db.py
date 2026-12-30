@@ -672,8 +672,8 @@ def fetch_index_daily_price_sources_on_date(
     conn: Connection[dict[str, Any]],
     codes: Sequence[str],
     trade_date: date,
-) -> dict[str, str]:
-    """查询指定交易日已有非空收盘的指数及其 price_source（重跑跳过已同步指数）。"""
+) -> dict[str, str | None]:
+    """查询指定交易日已有非空收盘的指数及其 price_source（含 NULL，供冲突识别与跳重）。"""
     if not codes:
         return {}
     with conn.cursor() as cur:
@@ -684,11 +684,15 @@ def fetch_index_daily_price_sources_on_date(
             where index_code = any(%s)
               and trade_date = %s
               and close is not null
-              and price_source is not null
             """,
             (list(codes), trade_date),
         )
-        return {str(row["index_code"]): str(row["price_source"]) for row in cur.fetchall()}
+        return {
+            str(row["index_code"]): (
+                str(row["price_source"]) if row["price_source"] is not None else None
+            )
+            for row in cur.fetchall()
+        }
 
 
 def fetch_sync_run_success_codes_for_session(

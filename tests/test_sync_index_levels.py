@@ -48,10 +48,11 @@ def test_sina_kline_rejects_non_finite_closes() -> None:
         '2026-12-29,7.0,7.0,7.0,NaN,|'
         '2026-12-30,7.0,7.0,7.0,Infinity");'
     )
-    assert parse_usdcnh_kline(mixed) == [{"trade_date": "2026-12-28", "close": 7.01}]
+    with pytest.raises(RuntimeError, match="invalid close on 2026-12-29"):
+        parse_usdcnh_kline(mixed)
 
     all_bad = 'var x=("2026-12-29,7.0,7.0,7.0,NaN,|2026-12-30,7.0,7.0,7.0,Infinity");'
-    with pytest.raises(RuntimeError, match="parsed no closes"):
+    with pytest.raises(RuntimeError, match="invalid close on 2026-12-29"):
         parse_usdcnh_kline(all_bad)
 
 
@@ -1003,6 +1004,129 @@ def test_non_ashare_conflicting_today_source_is_not_skipped_by_prior_run(
     assert summary.status == "success"
     assert fetched == ["HSI.HI"]
     assert "HSI.HI" not in summary.skipped_codes
+
+
+def test_non_ashare_conflict_with_null_source_or_stale_refetch_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """非 A 股当日存在 NULL 或错源收盘时必须重拉；重拉仅返前一日历史行时不得误报成功。"""
+    from scheduled_tasks.db import fetch_index_daily_price_sources_on_date
+
+    # 1. 验证 DB 查询包含 price_source IS NULL 的非空收盘行
+    executed_sql: list[str] = []
+
+    class FakeCur:
+        def execute(self, sql: str, _params: Any) -> None:
+            executed_sql.append(sql)
+
+        def fetchall(self) -> list[dict[str, Any]]:
+            return [{"index_code": "HSI.HI", "price_source": None}]
+
+        def __enter__(self) -> FakeCur:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    class FakeDbConn:
+        def cursor(self) -> FakeCur:
+            return FakeCur()
+
+    sources = fetch_index_daily_price_sources_on_date(
+        FakeDbConn(), ["HSI.HI"], date(2026, 12, 30)
+    )
+    assert sources == {"HSI.HI": None}
+    assert "price_source is not null" not in executed_sql[0].lower()
+
+    # 2. 当日 HSI.HI 来源为 None 且重拉仅返回前一日（12-29）时，必须标为失败而非 success
+    existing: dict[str, str | None] = {
+        "000905.SH": "csindex",
+        "000510.SH": "csindex",
+        "000922.SH": "csindex",
+        "399989.SZ": "csindex",
+        "000991.SH": "csindex",
+        "000990.SH": "csindex",
+        "000942.SH": "csindex",
+        "000815.SH": "csindex",
+        "399971.SZ": "csindex",
+        "000993.SH": "csindex",
+        "399975.SZ": "csindex",
+        "930955.CSI": "csindex",
+        "000300.SH": "csindex",
+        "000852.SH": "csindex",
+        "399006.SZ": "hongsehuojian",
+        "399606.SZ": "hongsehuojian",
+        "HSI.HI": None,
+        "HSHCI.HI": "hongsehuojian",
+    }
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_price_sources_on_date",
+        lambda *_a, **_k: existing,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_sync_run_success_codes_for_session",
+        lambda *_a, **_k: {"HSI.HI", "HSHCI.HI", "USDCNH.OTH"},
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_hongsehuojian_index_closes",
+        lambda _code, **_k: [{"trade_date": date(2026, 12, 29), "close": 22496.09}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.ensure_index_row",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.upsert_index_daily_metrics",
+        lambda _conn, rows: len(rows),
+    )
+
+    class Conn:
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    summary = sync_all_index_levels(
+        Conn(),
+        today=date(2026, 12, 30),
+        lookback_days=10,
+        require_session_date=True,
+    )
+    assert summary.status == "partial"
+    assert summary.failure_codes == ["HSI.HI"]
+    assert "HSI.HI" not in summary.price_sources
+    assert "conflicting price_source=None" in summary.errors[0]["error"]
+
+
+def test_hongsehuojian_num_rejects_malformed_non_empty_values_instead_of_silently_nulling() -> None:
+    """共享 _num 遇到非空坏值必须报错，防止行业权重残缺替换或 ETF 历史成交量被写 NULL。"""
+    from scheduled_tasks.etf.hongsehuojian_client import _num, build_etf_daily_rows
+
+    assert _num(None) is None
+    assert _num("") is None
+    assert _num("  ") is None
+    assert _num("12.34") == 12.34
+
+    for bad in ("--", "NaN", "Infinity", True):
+        with pytest.raises(ValueError):
+            _num(bad)
+
+    with pytest.raises(ValueError):
+        build_etf_daily_rows(
+            "510300",
+            raw_rows=[
+                {
+                    "tradeDate": "2026-12-30",
+                    "open": "4.0",
+                    "high": "4.1",
+                    "low": "3.9",
+                    "close": "4.05",
+                    "volume": "--",
+                }
+            ],
+            qfq_rows=[],
+        )
 
 
 def test_drop_spx_513500_migration_is_transactional_and_guards_remaining_refs() -> None:
