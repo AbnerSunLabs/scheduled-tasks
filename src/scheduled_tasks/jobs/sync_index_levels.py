@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from collections.abc import Callable
@@ -130,6 +131,7 @@ class SyncSummary:
     errors: list[dict[str, Any]] = field(default_factory=list)
     row_counts: dict[str, int] = field(default_factory=dict)
     latest_trade_dates: dict[str, str] = field(default_factory=dict)
+    price_sources: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -142,6 +144,7 @@ class SyncSummary:
             "errors": self.errors,
             "row_counts": self.row_counts,
             "latest_trade_dates": self.latest_trade_dates,
+            "price_sources": self.price_sources,
         }
 
 
@@ -180,6 +183,18 @@ class _EmptyCsindexCloseError(RuntimeError):
     """中证官网 HTTP 200 但未返回可用收盘（可能命中未同步完成的缓存节点）。"""
 
 
+def _valid_positive_close(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return value
+
+
 def fetch_hongsehuojian_index_closes(
     index_code: str,
     *,
@@ -196,12 +211,13 @@ def fetch_hongsehuojian_index_closes(
     zone, close_hour = session
     span = (end - start).days + 5
     max_bars = span if span <= HONGSEHUOJIAN_PAGE_COUNT else None
-    rows = fetch_index_daily_prices(index_code, end=end, max_bars=max_bars)
-    rows = [
-        {"trade_date": row["trade_date"], "close": float(row["close"])}
-        for row in rows
-        if row.get("close") is not None and start <= row["trade_date"] <= end
-    ]
+    raw_rows = fetch_index_daily_prices(index_code, end=end, max_bars=max_bars)
+    rows: list[dict[str, Any]] = []
+    for row in raw_rows:
+        close = _valid_positive_close(row.get("close"))
+        if close is None or not (start <= row["trade_date"] <= end):
+            continue
+        rows.append({"trade_date": row["trade_date"], "close": close})
     rows = drop_unclosed_session(
         rows,
         now=now or datetime.now(zone),
@@ -260,9 +276,9 @@ def fetch_closes(
         else:
             bars = fetch_index_daily_bars(index_code, start=start, end=end)
         rows = [
-            _close_row(index_code, str(bar["trade_date"]), float(bar["close"]), "csindex")
+            _close_row(index_code, str(bar["trade_date"]), close, "csindex")
             for bar in bars
-            if bar.get("close") is not None
+            if (close := _valid_positive_close(bar.get("close"))) is not None
         ]
         if not rows:
             raise _EmptyCsindexCloseError(f"csindex returned no close for {index_code}")
@@ -345,8 +361,14 @@ def sync_all_index_levels(
     prior_success_codes: set[str] = set()
     if should_skip_existing:
         all_codes = tuple(spec[0] for spec in INDEX_LEVEL_SPECS)
+        expected_sources = {code: src for code, _, _, src in INDEX_LEVEL_SPECS}
         existing_sources = fetch_index_daily_price_sources_on_date(conn, all_codes, session_day)
-        prior_success_codes = fetch_sync_run_success_codes_for_session(conn, JOB_NAME, session_day)
+        prior_success_codes = fetch_sync_run_success_codes_for_session(
+            conn,
+            JOB_NAME,
+            session_day,
+            expected_sources=expected_sources,
+        )
 
     for index_code, name, category, source in INDEX_LEVEL_SPECS:
         # 必须匹配本任务的 price_source，避免把估值任务先写的 000300.SH(hongsehuojian) 误判为已齐
@@ -357,6 +379,7 @@ def sync_all_index_levels(
         if should_skip_existing and (already_has_today_close or already_synced_non_ashare):
             summary.skipped_codes.append(index_code)
             summary.success_codes.append(index_code)
+            summary.price_sources[index_code] = source
             if already_has_today_close:
                 summary.latest_trade_dates[index_code] = session_day.isoformat()
             continue
@@ -396,6 +419,7 @@ def sync_all_index_levels(
                 summary.errors.append({"index_code": index_code, "error": err_msg})
             else:
                 summary.success_codes.append(index_code)
+                summary.price_sources[index_code] = source
         except Exception as exc:  # noqa: BLE001 — 单只失败只回滚这一只
             conn.rollback()
             summary.failure_codes.append(index_code)

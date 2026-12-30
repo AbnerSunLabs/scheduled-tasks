@@ -695,16 +695,20 @@ def fetch_sync_run_success_codes_for_session(
     conn: Connection[dict[str, Any]],
     job_name: str,
     session_date: date,
+    *,
+    expected_sources: dict[str, str] | None = None,
 ) -> set[str]:
     """查询同一 session_date 收盘后定时运行记录里成功过的代码并集。
 
     必须同时满足 require_session_date=true 与 post_close_session=true（港股 16:00 收盘后启动），
     避免盘中手点（无论是否填写当天日期）因港股未收盘而屏蔽晚间定时同步。
+    传入 ``expected_sources`` 时，仅复用 ``meta->'price_sources'`` 与当前数据源一致的记录，
+    避免切源当晚旧数据源的成功记录跳过新数据源。
     """
     with conn.cursor() as cur:
         cur.execute(
             """
-            select success_codes
+            select success_codes, meta->'price_sources' as price_sources
             from public.sync_runs
             where job_name = %s
               and status in ('success', 'partial')
@@ -717,8 +721,17 @@ def fetch_sync_run_success_codes_for_session(
         )
         done: set[str] = set()
         for row in cur.fetchall():
-            for code in row.get("success_codes") or []:
-                done.add(str(code))
+            row_sources = row.get("price_sources")
+            for raw_code in row.get("success_codes") or []:
+                code = str(raw_code)
+                if expected_sources is not None:
+                    expected = expected_sources.get(code)
+                    if (
+                        expected is not None
+                        and (not isinstance(row_sources, dict) or row_sources.get(code) != expected)
+                    ):
+                        continue
+                done.add(code)
         return done
 
 

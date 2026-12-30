@@ -149,6 +149,50 @@ def test_hongsehuojian_index_closes_drop_unclosed_session_by_market(
     assert calls[0] == ("HSHCI.HI", date(2026, 12, 30), 15)
 
 
+def test_hongsehuojian_index_closes_reject_non_finite_values_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """穿透真实解析链：红色火箭回包里的 NaN / Infinity 必须被过滤，不能落库。"""
+    payload = {
+        "code": "200",
+        "data": {
+            "columns": "tradeDate,open,high,low,close,volume",
+            "items": ";".join(
+                [
+                    "20261228,3470,3480,3460,3474.43,100",
+                    "20261229,3500,3520,3490,Infinity,100",
+                    "20261230,3500,3520,3490,NaN,100",
+                ]
+            ),
+        },
+    }
+    monkeypatch.setattr(
+        "scheduled_tasks.etf.hongsehuojian_client._http_get_json",
+        lambda _url: payload,
+    )
+    hk_closed = datetime(2026, 12, 30, 18, 0, tzinfo=ZoneInfo("Asia/Hong_Kong"))
+    rows = fetch_hongsehuojian_index_closes(
+        "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_closed
+    )
+    assert rows == [{"trade_date": date(2026, 12, 28), "close": 3474.43}]
+
+    all_bad = {
+        "code": "200",
+        "data": {
+            "columns": "tradeDate,close",
+            "items": "20261229,Infinity;20261230,NaN",
+        },
+    }
+    monkeypatch.setattr(
+        "scheduled_tasks.etf.hongsehuojian_client._http_get_json",
+        lambda _url: all_bad,
+    )
+    with pytest.raises(RuntimeError, match="hongsehuojian returned no close"):
+        fetch_hongsehuojian_index_closes(
+            "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_closed
+        )
+
+
 def test_drops_close_stamped_on_the_request_start() -> None:
     rows = [
         {"trade_date": "1996-09-14", "close": 1000.0},
@@ -253,6 +297,10 @@ def test_sync_writes_close_only_and_keeps_valuation_null(monkeypatch: pytest.Mon
         "SPX.OTH",
         "USDCNH.OTH",
     ]
+    assert summary.price_sources["SPX.OTH"] == "tencent"
+    assert summary.price_sources["HSHCI.HI"] == "hongsehuojian"
+    assert summary.price_sources["000300.SH"] == "csindex"
+    assert summary.price_sources["USDCNH.OTH"] == "sina"
     assert {row["price_source"] for row in written} == {
         "csindex",
         "hongsehuojian",
@@ -605,7 +653,7 @@ def test_stale_csindex_retries_across_empty_response_and_transient_error(
 
 
 def test_fetch_sync_run_success_codes_filters_require_session_date_only() -> None:
-    """盘中手点运行（require_session_date=false）不得计入晚间定时跳重。"""
+    """盘中运行不计入跳过；传入 expected_sources 时旧数据源或缺失来源的成功记录不得跳过新源。"""
     from scheduled_tasks.db import fetch_sync_run_success_codes_for_session
 
     executed_sql: list[str] = []
@@ -615,7 +663,24 @@ def test_fetch_sync_run_success_codes_filters_require_session_date_only() -> Non
             executed_sql.append(sql)
 
         def fetchall(self) -> list[dict]:
-            return [{"success_codes": ["SPX.OTH", "USDCNH.OTH"]}]
+            return [
+                # 旧版本运行（无 price_sources 字段）
+                {"success_codes": ["HSI.HI"], "price_sources": None},
+                # 旧数据源运行（eastmoney）
+                {
+                    "success_codes": ["SPX.OTH", "HSHCI.HI", "USDCNH.OTH"],
+                    "price_sources": {
+                        "SPX.OTH": "eastmoney",
+                        "HSHCI.HI": "eastmoney",
+                        "USDCNH.OTH": "sina",
+                    },
+                },
+                # 新数据源运行（tencent）
+                {
+                    "success_codes": ["SPX.OTH"],
+                    "price_sources": {"SPX.OTH": "tencent"},
+                },
+            ]
 
         def __enter__(self) -> FakeCur:
             return self
@@ -628,11 +693,20 @@ def test_fetch_sync_run_success_codes_filters_require_session_date_only() -> Non
             return FakeCur()
 
     codes = fetch_sync_run_success_codes_for_session(
-        FakeConn(), "sync_index_levels", date(2026, 12, 28)
+        FakeConn(),
+        "sync_index_levels",
+        date(2026, 12, 30),
+        expected_sources={
+            "HSI.HI": "hongsehuojian",
+            "HSHCI.HI": "hongsehuojian",
+            "SPX.OTH": "tencent",
+            "USDCNH.OTH": "sina",
+        },
     )
     assert codes == {"SPX.OTH", "USDCNH.OTH"}
     assert "require_session_date" in executed_sql[0]
     assert "post_close_session" in executed_sql[0]
+    assert "price_sources" in executed_sql[0]
 
 
 def test_is_post_close_session_blocks_intraday_manual_run_with_today_date() -> None:
@@ -790,3 +864,4 @@ def test_latest_index_dispatch_migration_matches_all_index_level_specs() -> None
     assert "price_source = 'hongsehuojian'" in body
     assert "require_session_date" in body
     assert "post_close_session" in body
+    assert "r.meta->'price_sources'->>spec.code = spec.expected_source" in body

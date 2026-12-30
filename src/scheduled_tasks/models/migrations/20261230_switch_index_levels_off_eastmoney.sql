@@ -72,6 +72,7 @@ begin
       and coalesce((r.meta->>'require_session_date')::boolean, false) is true
       and coalesce((r.meta->>'post_close_session')::boolean, false) is true
       and spec.code = any(r.success_codes)
+      and r.meta->'price_sources'->>spec.code = spec.expected_source
   );
 
   if (

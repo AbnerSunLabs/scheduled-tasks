@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 import ssl
 import time
 import urllib.error
@@ -281,9 +282,12 @@ def fetch_kline_history(
 
 
 def _num(value: Any) -> float | None:
-    if value is None or value == "":
+    if value is None or value == "" or isinstance(value, bool):
         return None
-    return float(value)
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        return None
+    return parsed
 
 
 def build_etf_daily_rows(
