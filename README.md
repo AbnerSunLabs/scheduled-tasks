@@ -14,7 +14,7 @@ GitHub Actions 定时任务：将 **红色火箭（`hongsehuojian`）** ETF 日 
 
 ### ETF 日 K
 
-- 从 `etf_pool` 读取当前池（排除黑名单后断言 20 只）。
+- 从 `etf_pool` 读取当前池（排除黑名单后断言 19 只）。
 - 写入 `etf_daily`：不复权 OHLCV + 前复权 OHLC + `price_source='hongsehuojian'`；已官网纠偏（`sse`/`szse`）的行不覆盖不复权 OHLC。
 - 写入 `sync_runs`（`job_name=sync_etf_kline_hongsehuojian`；历史 run 可能仍为 `sync_etf_kline_yfinance`）。
 - 模式：`full` / `incremental` / `adj_check`。
@@ -39,18 +39,17 @@ GitHub Actions 定时任务：将 **红色火箭（`hongsehuojian`）** ETF 日 
 
 - 中证官网 `index-perf`（14 只）：沪深300 `000300.SH`、中证500 `000905.SH`、中证A500 `000510.SH`、中证1000 `000852.SH`、中证红利 `000922.SH`、中证红利低波动100 `930955.CSI`、中证医疗 `399989.SZ`、全指医药 `000991.SH`、全指消费 `000990.SH`、内地消费 `000942.SH`、中证细分食品饮料 `000815.SH`、中证传媒 `399971.SZ`、全指信息 `000993.SH`、证券公司 `399975.SZ`。
 - 红色火箭日 K（4 只）：恒生指数 `HSI.HI`、恒生医疗 `HSHCI.HI`（港股 16:00 前不写当天），创业板指 `399006.SZ`、创业板R `399606.SZ`（上海 15:00 前不写当天）。
-- 腾讯财经日线（1 只）：标普500 `SPX.OTH`（腾讯代码 `us.INX`，美东 16:00 前不写当天）。
 - 新浪离岸日线 `fx_susdcnh`（1 只）：美元兑人民币 `USDCNH.OTH`，收盘按 1 美元计。`indices.code` 用已有的 `OTH` 后缀。
-- 只写 `index_daily_metrics.close` 与 `price_source`（`csindex` / `hongsehuojian` / `tencent` / `sina`）；PE/PB 传空，不覆盖红色火箭已有估值。
+- 只写 `index_daily_metrics.close` 与 `price_source`（`csindex` / `hongsehuojian` / `sina`）；PE/PB 传空，不覆盖红色火箭已有估值。
 - 入口：`python -m scheduled_tasks.jobs.sync_index_levels`。
-- 闹钟在数据库里：工作日北京时间 19:30、20:30、21:30 叫醒 `Sync index levels`，并写上当天日期与 `is_last_slot`。14 只中证 A 股同源收盘、2 只红色火箭 A 股同源收盘及 4 只非 A 股当日完成记录全部齐全才不再叫。定时重跑会跳过当天已有同源收盘的指数以及同日定时运行已成功的非 A 股指数，只补缺项；手点运行不填日期时全量刷新。
+- 闹钟在数据库里：工作日北京时间 19:30、20:30、21:30 叫醒 `Sync index levels`，并写上当天日期与 `is_last_slot`。14 只中证 A 股同源收盘、2 只红色火箭 A 股同源收盘及 3 只非 A 股当日完成记录全部齐全才不再叫。定时重跑会跳过当天已有同源收盘的指数以及同日定时运行已成功的非 A 股指数，只补缺项；手点运行不填日期时全量刷新。
 
 ### 指数前十大持仓
 
 - 中证官网 `weight/top10new` 14 只：中证500 `000905.SH`、中证红利 `000922.SH`、中证医疗 `399989.SZ`、全指医药 `000991.SH`、全指消费 `000990.SH`、内地消费 `000942.SH`、中证细分食品饮料 `000815.SH`、中证传媒 `399971.SZ`、全指信息 `000993.SH`、证券公司 `399975.SZ`、中证红利低波动100 `930955.CSI`、沪深300 `000300.SH`、中证1000 `000852.SH`、中证A500 `000510.SH`。
 - 国证官网 `sample-detail/detail` 1 只：创业板R `399606.SZ`。官网的成分明细不回显指数，创业板指和它成分相同、两次请求的回包一模一样，所以国证这边只留这一只。
 - 每只指数每个数据日十行写进 `index_top_holdings`，数据日用官网给出的那一天。官网只给最新一期，所以每个交易日都要当天拿到；过了次日早上还没拿到的，事后补不回来。
-- 名单在 `src/scheduled_tasks/jobs/sync_index_top_holdings.py` 的 `INDEX_HOLDING_SPECS`，和网站仓库（stock-charts）的持仓名单一致。加一只、减一只时要改三处：这里的名单、网站仓库的名单、闹钟迁移 `20261207_dispatch_index_top_holdings_from_db.sql` 里判断「到齐了」用的名单和只数，改完在线上库重新执行那份迁移（有测试核对任务名单和闹钟名单一致）。恒生、标普的官网不给权重，不在名单里。
+- 名单在 `src/scheduled_tasks/jobs/sync_index_top_holdings.py` 的 `INDEX_HOLDING_SPECS`，和网站仓库（stock-charts）的持仓名单一致。加一只、减一只时要改三处：这里的名单、网站仓库的名单、闹钟迁移 `20261207_dispatch_index_top_holdings_from_db.sql` 里判断「到齐了」用的名单和只数，改完在线上库重新执行那份迁移（有测试核对任务名单和闹钟名单一致）。恒生官网不给权重，不在名单里。
 - 写入前复核：正好十条、名次 1 到 10 各一条且权重从大到小、权重都大于 0 且不超过 100%、合计不超过 100%（留舍入误差），通过了才整批替换这只指数这个数据日的十行；库里这一期和要写的逐行相同就不动它。单只失败只回滚这一只。
 - 入口：`python -m scheduled_tasks.jobs.sync_index_top_holdings`。不带 `SESSION_DATE`（手点运行）时，官网最新的一期写进去就算完成。
 - 闹钟在数据库里：每个工作日北京时间 09:40、10:40 拿前一个交易日定稿（由闹钟把前一工作日写进日期，休市由闸门跳过）；15 只这一天的十行都到齐就不再叫（晚间官网数据常未披露齐，已取消晚间档）。
@@ -170,11 +169,13 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   -f src/scheduled_tasks/models/migrations/20261229_alert_gate_and_index_dispatch.sql
 ```
 
-10. **指数收盘迁出东方财富后的派发判停切换**（仅更新 `private.dispatch_index_level_sync()`，将 5 只原东财指数判停口径切为 4 只 `hongsehuojian` + `SPX.OTH` 走 `tencent`，幂等可重跑）：
+10. **指数收盘迁出东方财富与下线标普 500**（更新 `private.dispatch_index_level_sync()` 判停口径为 19 只，并事务内幂等出池 `513500` 及清理 `SPX.OTH` 历史数据）：
 
 ```bash
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   -f src/scheduled_tasks/models/migrations/20261230_switch_index_levels_off_eastmoney.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -f src/scheduled_tasks/models/migrations/20261230_drop_spx_513500.sql
 ```
 
 ## 本地运行

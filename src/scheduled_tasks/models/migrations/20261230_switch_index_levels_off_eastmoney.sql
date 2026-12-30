@@ -1,8 +1,8 @@
--- 指数收盘派发判停口径切换：5 只原东方财富指数迁出东财，改为 4 只红色火箭 + 标普 500 腾讯行情。
+-- 指数收盘派发判停口径切换：迁出东方财富并下线标普 500（SPX.OTH），全池共 19 只指数。
 -- - 14 只中证 A 股指数当天有 price_source='csindex' 的非空收盘
 -- - 2 只红色火箭 A 股指数（399006.SZ、399606.SZ）当天有 price_source='hongsehuojian' 的非空收盘
--- - 4 只非 A 股指数（HSI.HI/HSHCI.HI=hongsehuojian、SPX.OTH=tencent、USDCNH.OTH=sina）
---   当天有匹配 price_source 的非空收盘，或同日收盘后定时运行已记入 success_codes
+-- - 3 只非 A 股指数（HSI.HI/HSHCI.HI=hongsehuojian、USDCNH.OTH=sina）
+--   当天有匹配 price_source 的非空收盘，或同日收盘后定时运行已记入匹配来源的 success_codes
 -- 保留 is_last_slot 末档告警标记与既有 cron.job 时点。
 
 create or replace function private.dispatch_index_level_sync()
@@ -38,7 +38,6 @@ declare
   non_ashare_specs constant text[][] := array[
     array['HSI.HI', 'hongsehuojian'],
     array['HSHCI.HI', 'hongsehuojian'],
-    array['SPX.OTH', 'tencent'],
     array['USDCNH.OTH', 'sina']
   ];
   non_ashare_done integer;

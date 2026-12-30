@@ -180,7 +180,7 @@ where prev_qfq is not null
 select count(*) as pool_size
 from etf_pool
 where etf_code not in ('512660', '159992');
--- 期望：20（排除历史黑名单后与 EXPECTED_POOL_SIZE 一致）
+-- 期望：19（排除历史黑名单且下线 513500 后与 EXPECTED_POOL_SIZE 一致）
 ```
 
 ```sql

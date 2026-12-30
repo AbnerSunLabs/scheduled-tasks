@@ -209,7 +209,7 @@ erDiagram
 
 ### `index_daily_metrics` — 指数日指标
 
-> DDL 见 `schema.sql` 与 `migrations/20260721_add_index_daily_metrics.sql`。表注释：指数日指标（收盘点位、PE TTM、PB）。与已删除的 `index_daily_prices` 不同：同一主键下可同时存点位与估值字段。估值主写：`sync_hongsehuojian_fill_validate`。收盘另由 `sync_index_levels` 按 `INDEX_LEVEL_SPECS` 写入跟踪指数（只更新 `close` / `price_source`）：14 只中证走官网，恒生/恒生医疗/创业板指/创业板R 走红色火箭，标普500 `SPX.OTH` 走腾讯财经，离岸人民币走新浪。
+> DDL 见 `schema.sql` 与 `migrations/20260721_add_index_daily_metrics.sql`。表注释：指数日指标（收盘点位、PE TTM、PB）。与已删除的 `index_daily_prices` 不同：同一主键下可同时存点位与估值字段。估值主写：`sync_hongsehuojian_fill_validate`。收盘另由 `sync_index_levels` 按 `INDEX_LEVEL_SPECS` 写入跟踪指数（只更新 `close` / `price_source`）：14 只中证走官网，恒生/恒生医疗/创业板指/创业板R 走红色火箭，离岸人民币走新浪（标普 500 与 513500 已由 `20261230_drop_spx_513500.sql` 下线）。
 
 | 列名               | 类型          | 约束                                | 说明                                              |
 | ------------------ | ------------- | ----------------------------------- | ------------------------------------------------- |

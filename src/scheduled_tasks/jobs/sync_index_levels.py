@@ -40,13 +40,6 @@ from scheduled_tasks.etf.sina_forex_client import (
 from scheduled_tasks.etf.sina_forex_client import (
     fetch_usdcnh_daily_closes,
 )
-from scheduled_tasks.etf.tencent_index_client import (
-    PRICE_SOURCE as TENCENT_PRICE_SOURCE,
-)
-from scheduled_tasks.etf.tencent_index_client import (
-    drop_unclosed_session,
-    fetch_tencent_index_closes,
-)
 from scheduled_tasks.http_retry import is_retryable_http_error
 from scheduled_tasks.market.ashare_trading_day import shanghai_today
 
@@ -92,8 +85,6 @@ INDEX_LEVEL_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("HSHCI.HI", "恒生医疗", "行业", HONGSEHUOJIAN_PRICE_SOURCE),
     ("000300.SH", "沪深300", "宽基", "csindex"),
     ("000852.SH", "中证1000", "宽基", "csindex"),
-    # 标普 500 红色火箭无日 K，改走腾讯行情（us.INX），指数表代码保留 SPX.OTH。
-    ("SPX.OTH", "标普500", "宽基", TENCENT_PRICE_SOURCE),
     # indices.code 必须带交易所后缀。离岸没有沪深代码，用已有的 OTH。
     ("USDCNH.OTH", "美元兑人民币", "汇率", SINA_PRICE_SOURCE),
 )
@@ -183,6 +174,21 @@ class _EmptyCsindexCloseError(RuntimeError):
     """中证官网 HTTP 200 但未返回可用收盘（可能命中未同步完成的缓存节点）。"""
 
 
+def drop_unclosed_session(
+    rows: list[dict[str, Any]],
+    *,
+    now: datetime,
+    zone: ZoneInfo,
+    close_hour: int,
+) -> list[dict[str, Any]]:
+    """收盘时刻前，最后一根还是盘中价。时区按该指数的交易时段。"""
+    local = now.astimezone(zone)
+    session_close = local.replace(hour=close_hour, minute=0, second=0, microsecond=0)
+    if local >= session_close:
+        return rows
+    return [row for row in rows if row["trade_date"] < local.date()]
+
+
 def _valid_positive_close(raw: Any) -> float | None:
     if raw is None or isinstance(raw, bool):
         return None
@@ -245,17 +251,6 @@ def fetch_closes(
                 str(bar["trade_date"]),
                 float(bar["close"]),
                 HONGSEHUOJIAN_PRICE_SOURCE,
-            )
-            for bar in bars
-        ]
-    if source == TENCENT_PRICE_SOURCE:
-        bars = fetch_tencent_index_closes(index_code, start=start, end=end)
-        return [
-            _close_row(
-                index_code,
-                str(bar["trade_date"]),
-                float(bar["close"]),
-                TENCENT_PRICE_SOURCE,
             )
             for bar in bars
         ]

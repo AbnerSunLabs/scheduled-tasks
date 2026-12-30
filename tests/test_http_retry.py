@@ -14,7 +14,6 @@ from scheduled_tasks.etf import (
     cnindex_client,
     csindex_client,
     eastmoney_fund_nav,
-    tencent_index_client,
 )
 from scheduled_tasks.http_retry import is_retryable_http_error, retry_transient_http
 from scheduled_tasks.jobs.sync_index_top_holdings import INDEX_HOLDING_SPECS
@@ -89,20 +88,13 @@ def test_clients_retry_on_remote_disconnect_and_send_connection_close(
             return None
 
     seen_headers: list[dict[str, str]] = []
-    attempts_left = {"qq": 2, "nav": 1, "csi": 1}
+    attempts_left = {"nav": 1, "csi": 1}
     disconnect_msg = "Remote end closed connection without response"
 
     def fake_urlopen(req: Any, **_kwargs: Any) -> FakeResp:
         headers = {k.lower(): v for k, v in req.header_items()}
         seen_headers.append(headers)
         url = req.full_url
-        if "web.ifzq.gtimg.cn" in url:
-            if attempts_left["qq"] > 0:
-                attempts_left["qq"] -= 1
-                raise http.client.RemoteDisconnected(disconnect_msg)
-            return FakeResp(
-                b'{"code":0,"msg":"","data":{"us.INX":{"day":[["2026-12-28","7395","7418.97"]]}}}'
-            )
         if "fund.eastmoney.com" in url:
             if attempts_left["nav"] > 0:
                 attempts_left["nav"] -= 1
@@ -117,9 +109,6 @@ def test_clients_retry_on_remote_disconnect_and_send_connection_close(
 
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
 
-    qq_payload = tencent_index_client._http_get_json("https://web.ifzq.gtimg.cn/test")
-    assert qq_payload["code"] == 0
-
     nav_text = eastmoney_fund_nav._http_get_text("https://fund.eastmoney.com/pingzhongdata/004752.js")
     assert "Data_netWorthTrend" in nav_text
 
@@ -127,7 +116,7 @@ def test_clients_retry_on_remote_disconnect_and_send_connection_close(
     assert csi_payload["code"] == "200"
 
     assert all(h.get("connection") == "close" for h in seen_headers)
-    assert any(h.get("referer") == "https://gu.qq.com/" for h in seen_headers)
+    assert any(h.get("referer") == "https://fund.eastmoney.com/" for h in seen_headers)
 
 
 def test_retry_closes_discarded_http_error_and_stops_on_total_budget() -> None:
