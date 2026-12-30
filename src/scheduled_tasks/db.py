@@ -727,8 +727,9 @@ def fetch_sync_run_success_codes_for_session(
                 if expected_sources is not None:
                     expected = expected_sources.get(code)
                     if (
-                        expected is not None
-                        and (not isinstance(row_sources, dict) or row_sources.get(code) != expected)
+                        expected is None
+                        or not isinstance(row_sources, dict)
+                        or row_sources.get(code) != expected
                     ):
                         continue
                 done.add(code)

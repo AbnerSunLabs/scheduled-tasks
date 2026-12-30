@@ -45,7 +45,7 @@ from scheduled_tasks.market.ashare_trading_day import (
 )
 
 JOB_NAME = "sync_etf_kline_hongsehuojian"
-EXCLUDED_CODES = frozenset({"512660", "159992"})
+EXCLUDED_CODES = frozenset({"512660", "159992", "513500"})
 EXPECTED_POOL_SIZE = 19
 ETF_CODE_RE = re.compile(r"^\d{6}$")
 SUMMARY_PATH = Path("artifacts/sync_etf_kline_summary.json")

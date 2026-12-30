@@ -56,6 +56,9 @@ DEFAULT_INDEX_CODE = "399989.SZ"
 DEFAULT_INDEX_NAME = "中证医疗"
 DEFAULT_EPSILON = 0.001
 MAX_MISMATCH_SAMPLES = 50
+# 已出池/下线标的，禁止通过显式参数写回已清理的历史数据
+RETIRED_ETF_CODES = frozenset({"512660", "159992", "513500"})
+RETIRED_INDEX_CODES = frozenset({"SPX.OTH"})
 
 INDEX_DISPLAY_NAMES: dict[str, str] = {
     "399989.SZ": "中证医疗",
@@ -438,6 +441,14 @@ def run(
 ) -> SyncSummary:
     if mode not in {"incremental", "full", "valuation-only"}:
         raise ValueError(f"unsupported mode: {mode}")
+    etf_norm = etf_code.strip()
+    index_norm = index_code.strip().upper()
+    if mode != "valuation-only" and etf_norm in RETIRED_ETF_CODES:
+        raise ValueError(f"retired etf_code is blocked: {etf_norm}")
+    if index_norm in RETIRED_INDEX_CODES:
+        raise ValueError(f"retired index_code is blocked: {index_norm}")
+    etf_code = etf_norm
+    index_code = index_norm
     settings = load_settings()
     summary = SyncSummary(etf_code=etf_code, index_code=index_code)
     codes = (index_code,) if mode == "valuation-only" else (etf_code, index_code)

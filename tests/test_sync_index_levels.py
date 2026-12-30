@@ -42,6 +42,19 @@ def test_sina_kline_uses_the_close_after_low_and_high() -> None:
     ]
 
 
+def test_sina_kline_rejects_non_finite_closes() -> None:
+    mixed = (
+        'var x=("2026-12-28,7.0,7.0,7.0,7.01,|'
+        '2026-12-29,7.0,7.0,7.0,NaN,|'
+        '2026-12-30,7.0,7.0,7.0,Infinity");'
+    )
+    assert parse_usdcnh_kline(mixed) == [{"trade_date": "2026-12-28", "close": 7.01}]
+
+    all_bad = 'var x=("2026-12-29,7.0,7.0,7.0,NaN,|2026-12-30,7.0,7.0,7.0,Infinity");'
+    with pytest.raises(RuntimeError, match="parsed no closes"):
+        parse_usdcnh_kline(all_bad)
+
+
 def test_drop_unclosed_session_respects_market_close_hour() -> None:
     rows = [
         {"trade_date": date(2026, 10, 27), "close": 23041.32},
@@ -59,18 +72,23 @@ def test_hongsehuojian_index_closes_drop_unclosed_session_by_market(
 ) -> None:
     calls: list[tuple[str, date | None, int | None]] = []
 
-    def fake_prices(
-        index_code: str, *, end: date | None = None, max_bars: int | None = None
+    def fake_history(
+        security_code: str,
+        *,
+        adjust: str = "0",
+        end: date | None = None,
+        max_bars: int | None = None,
     ) -> list[dict[str, Any]]:
-        calls.append((index_code, end, max_bars))
+        assert adjust == "0"
+        calls.append((security_code, end, max_bars))
         return [
-            {"trade_date": date(2026, 12, 29), "close": 3510.63},
-            {"trade_date": date(2026, 12, 30), "close": 3525.60},
+            {"tradeDate": "2026-12-29", "close": "3510.63"},
+            {"tradeDate": "2026-12-30", "close": "3525.60"},
         ]
 
     monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_prices",
-        fake_prices,
+        "scheduled_tasks.jobs.sync_index_levels.fetch_kline_history",
+        fake_history,
     )
     # 港股 15:30 尚未收盘，必须丢弃 12-30 盘中价；16:00 收盘后保留
     hk_intraday = datetime(2026, 12, 30, 15, 30, tzinfo=ZoneInfo("Asia/Hong_Kong"))
@@ -98,10 +116,38 @@ def test_hongsehuojian_index_closes_drop_unclosed_session_by_market(
     assert calls[0] == ("HSHCI.HI", date(2026, 12, 30), 15)
 
 
-def test_hongsehuojian_index_closes_reject_non_finite_values_end_to_end(
+def test_hongsehuojian_locks_clock_before_http_across_close_boundary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """穿透真实解析链：红色火箭回包里的 NaN / Infinity 必须被过滤，不能落库。"""
+    """14:59:59 发起请求、15:00:01 才返回时，必须按请求开始时刻丢弃当天盘中快照。"""
+    sh = ZoneInfo("Asia/Shanghai")
+    current_time = [datetime(2026, 12, 30, 14, 59, 59, tzinfo=sh)]
+
+    def slow_history(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        # 模拟 HTTP 返回期间跨过 15:00 收盘边界
+        current_time[0] = datetime(2026, 12, 30, 15, 0, 1, tzinfo=sh)
+        return [
+            {"tradeDate": "2026-12-29", "close": "2199.484"},
+            {"tradeDate": "2026-12-30", "close": "2195.00"},
+        ]
+
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_kline_history",
+        slow_history,
+    )
+    rows = fetch_hongsehuojian_index_closes(
+        "399006.SZ",
+        start=date(2026, 12, 20),
+        end=date(2026, 12, 30),
+        clock_fn=lambda _zone: current_time[0],
+    )
+    assert rows == [{"trade_date": date(2026, 12, 29), "close": 2199.484}]
+
+
+def test_hongsehuojian_index_closes_fail_when_closed_bar_is_non_finite_or_bad(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """穿透真实解析链：已收盘行若出现 NaN/Infinity/占位串，直接报错保留晚间重试机会。"""
     payload = {
         "code": "200",
         "data": {
@@ -109,7 +155,6 @@ def test_hongsehuojian_index_closes_reject_non_finite_values_end_to_end(
             "items": ";".join(
                 [
                     "20261228,3470,3480,3460,3474.43,100",
-                    "20261229,3500,3520,3490,Infinity,100",
                     "20261230,3500,3520,3490,NaN,100",
                 ]
             ),
@@ -120,23 +165,29 @@ def test_hongsehuojian_index_closes_reject_non_finite_values_end_to_end(
         lambda _url: payload,
     )
     hk_closed = datetime(2026, 12, 30, 18, 0, tzinfo=ZoneInfo("Asia/Hong_Kong"))
-    rows = fetch_hongsehuojian_index_closes(
-        "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_closed
-    )
-    assert rows == [{"trade_date": date(2026, 12, 28), "close": 3474.43}]
+    with pytest.raises(RuntimeError, match="invalid close for HSHCI.HI on 2026-12-30"):
+        fetch_hongsehuojian_index_closes(
+            "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_closed
+        )
+
+    # 盘中未收盘的当天即使出现占位串，也按未收盘丢弃、保留历史已收盘行
+    hk_intraday = datetime(2026, 12, 30, 15, 30, tzinfo=ZoneInfo("Asia/Hong_Kong"))
+    assert fetch_hongsehuojian_index_closes(
+        "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_intraday
+    ) == [{"trade_date": date(2026, 12, 28), "close": 3474.43}]
 
     all_bad = {
         "code": "200",
         "data": {
             "columns": "tradeDate,close",
-            "items": "20261229,Infinity;20261230,NaN",
+            "items": "20261229,Infinity;20261230,--",
         },
     }
     monkeypatch.setattr(
         "scheduled_tasks.etf.hongsehuojian_client._http_get_json",
         lambda _url: all_bad,
     )
-    with pytest.raises(RuntimeError, match="hongsehuojian returned no close"):
+    with pytest.raises(RuntimeError, match="invalid close for HSHCI.HI on 2026-12-29"):
         fetch_hongsehuojian_index_closes(
             "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_closed
         )
@@ -661,10 +712,11 @@ def test_fetch_sync_run_success_codes_filters_require_session_date_only() -> Non
             return [
                 # 旧版本运行（无 price_sources 字段）
                 {"success_codes": ["HSI.HI"], "price_sources": None},
-                # 旧数据源运行（eastmoney）
+                # 旧数据源运行（eastmoney）及已下线旧代码（SPX.OTH）
                 {
-                    "success_codes": ["HSHCI.HI", "USDCNH.OTH"],
+                    "success_codes": ["SPX.OTH", "HSHCI.HI", "USDCNH.OTH"],
                     "price_sources": {
+                        "SPX.OTH": "eastmoney",
                         "HSHCI.HI": "eastmoney",
                         "USDCNH.OTH": "sina",
                     },
@@ -807,9 +859,23 @@ def test_stale_csindex_preserves_trailing_network_error_in_message(
     assert "last_retry_error=csindex read timed out" in summary.errors[0]["error"]
 
 
+def _load_strip_sql_comments() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_alarm_slots_helper", Path(__file__).with_name("test_alarm_slots.py")
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.strip_sql_comments
+
+
 def test_latest_index_dispatch_migration_matches_all_index_level_specs() -> None:
     """最新 dispatch_index_level_sync 迁移须与 INDEX_LEVEL_SPECS 19 只标的及源一致。"""
     from scheduled_tasks.jobs.sync_index_levels import INDEX_LEVEL_SPECS, is_ashare_index
+
+    strip_sql_comments = _load_strip_sql_comments()
 
     migrations_dir = (
         Path(__file__).resolve().parents[1] / "src/scheduled_tasks/models/migrations"
@@ -820,7 +886,8 @@ def test_latest_index_dispatch_migration_matches_all_index_level_specs() -> None
     )
     latest_body: str | None = None
     for path in sorted(migrations_dir.glob("*.sql")):
-        match = fn_pattern.search(path.read_text(encoding="utf-8"))
+        cleaned = strip_sql_comments(path.read_text(encoding="utf-8"))
+        match = fn_pattern.search(cleaned)
         if match is not None:
             latest_body = match.group(1)
     assert latest_body is not None
@@ -854,10 +921,92 @@ def test_latest_index_dispatch_migration_matches_all_index_level_specs() -> None
     assert "require_session_date" in body
     assert "post_close_session" in body
     assert "r.meta->'price_sources'->>spec.code = spec.expected_source" in body
+    assert "m_conflict.price_source is distinct from spec.expected_source" in body
 
 
-def test_drop_spx_513500_migration_is_transactional_and_scoped() -> None:
-    """出池清理 513500 与 SPX.OTH 的迁移必须在事务内且严格按标的代码限定删除范围。"""
+def test_non_ashare_conflicting_today_source_is_not_skipped_by_prior_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """当日已有错源非空收盘（如东财）时，即使同日有新源成功记录也必须重新同步覆盖。"""
+    fetched: list[str] = []
+
+    def fake_hongsehuojian(index_code: str, *, start: date, end: date) -> list[dict[str, Any]]:
+        del start, end
+        fetched.append(index_code)
+        return [{"trade_date": date(2026, 12, 30), "close": 22723.81}]
+
+    existing = {
+        "000905.SH": "csindex",
+        "000510.SH": "csindex",
+        "000922.SH": "csindex",
+        "399989.SZ": "csindex",
+        "000991.SH": "csindex",
+        "000990.SH": "csindex",
+        "000942.SH": "csindex",
+        "000815.SH": "csindex",
+        "399971.SZ": "csindex",
+        "000993.SH": "csindex",
+        "399975.SZ": "csindex",
+        "930955.CSI": "csindex",
+        "000300.SH": "csindex",
+        "000852.SH": "csindex",
+        "399006.SZ": "hongsehuojian",
+        "399606.SZ": "hongsehuojian",
+        # HSI.HI 当日收盘被旧任务写成 eastmoney，存在来源冲突
+        "HSI.HI": "eastmoney",
+        "HSHCI.HI": "hongsehuojian",
+    }
+    prior_success = {"HSI.HI", "HSHCI.HI", "USDCNH.OTH"}
+
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_bars",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("csindex should be skipped")),
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_hongsehuojian_index_closes",
+        fake_hongsehuojian,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_usdcnh_daily_closes",
+        lambda **_k: (_ for _ in ()).throw(AssertionError("usdcnh should be skipped")),
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_price_sources_on_date",
+        lambda *_a, **_k: existing,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_sync_run_success_codes_for_session",
+        lambda *_a, **_k: prior_success,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.ensure_index_row",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.upsert_index_daily_metrics",
+        lambda _conn, rows: len(rows),
+    )
+
+    class Conn:
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    summary = sync_all_index_levels(
+        Conn(),
+        today=date(2026, 12, 30),
+        lookback_days=10,
+        require_session_date=True,
+    )
+    assert summary.status == "success"
+    assert fetched == ["HSI.HI"]
+    assert "HSI.HI" not in summary.skipped_codes
+
+
+def test_drop_spx_513500_migration_is_transactional_and_guards_remaining_refs() -> None:
+    """出池清理 513500 与 SPX.OTH 的迁移须单事务执行、严格限定代码并在残留引用时报错回滚。"""
     sql = (
         Path(__file__).resolve().parents[1]
         / "src/scheduled_tasks/models/migrations/20261230_drop_spx_513500.sql"
@@ -866,6 +1015,28 @@ def test_drop_spx_513500_migration_is_transactional_and_scoped() -> None:
     assert "begin;" in low and "commit;" in low
     assert "delete from public.etf_pool\nwhere etf_code = '513500';" in low
     assert "delete from public.etf_daily\nwhere etf_code = '513500';" in low
+    assert "raise exception 'cannot drop spx.oth" in low
     assert "delete from public.index_valuation\nwhere tracking_index_code = 'spx.oth';" in low
-    assert "delete from public.indices\nwhere code = 'spx.oth'" in low
-    assert "not exists" in low
+    assert "delete from public.indices\nwhere code = 'spx.oth';" in low
+
+
+def test_write_entrypoints_block_retired_513500_and_spx() -> None:
+    """已下线的 513500 与 SPX.OTH 在全部显式写入入口均须被直接拒绝，防止清库后回写。"""
+    from scheduled_tasks.jobs import (
+        sync_etf_kline_hongsehuojian,
+        sync_hongsehuojian_fill_validate,
+        sync_official_cross_check,
+    )
+
+    with pytest.raises(ValueError, match="excluded"):
+        sync_etf_kline_hongsehuojian.parse_codes_arg("513500")
+    with pytest.raises(ValueError, match="retired etf_code"):
+        sync_hongsehuojian_fill_validate.run(etf_code="513500", index_code="000300.SH")
+    with pytest.raises(ValueError, match="retired index_code"):
+        sync_hongsehuojian_fill_validate.run(
+            etf_code="510300", index_code="SPX.OTH", mode="valuation-only"
+        )
+    with pytest.raises(ValueError, match="retired etf_code"):
+        sync_official_cross_check.run(etf_code="513500", skip_index=True)
+    with pytest.raises(ValueError, match="retired index_code"):
+        sync_official_cross_check.run(etf_code="510300", index_code="SPX.OTH")

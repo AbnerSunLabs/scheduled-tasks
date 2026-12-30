@@ -68,8 +68,9 @@ FULL_ETF_MAX_BARS = 10_000
 MAX_MISMATCH_SAMPLES = 50
 # 全池连打 yunhq 易断连；标的间稍作间隔
 INTER_SYMBOL_DELAY_SEC = 0.8
-# 与红色火箭 ETF 日 K 主写 job 一致：池断言排除黑名单
-EXCLUDED_POOL_CODES = frozenset({"512660", "159992"})
+# 与红色火箭 ETF 日 K 主写 job 一致：池断言与显式入参均排除已下线标的
+EXCLUDED_POOL_CODES = frozenset({"512660", "159992", "513500"})
+RETIRED_INDEX_CODES = frozenset({"SPX.OTH"})
 
 ETF_COMPARE_FIELDS = ("open", "high", "low", "close")
 
@@ -335,6 +336,12 @@ def run(
     skip_index: bool = False,
     end: date | None = None,
 ) -> SyncSummary:
+    etf_code = etf_code.strip()
+    index_code = index_code.strip().upper()
+    if not from_pool and etf_code in EXCLUDED_POOL_CODES:
+        raise ValueError(f"retired etf_code is blocked: {etf_code}")
+    if not skip_index and index_code in RETIRED_INDEX_CODES:
+        raise ValueError(f"retired index_code is blocked: {index_code}")
     settings = load_settings()
     explicit_end = end
     summary = SyncSummary(

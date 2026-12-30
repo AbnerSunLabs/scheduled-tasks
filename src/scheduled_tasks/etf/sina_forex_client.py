@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 import ssl
 import urllib.request
 from collections.abc import Callable
@@ -51,7 +52,7 @@ def parse_usdcnh_kline(payload: str) -> list[dict[str, Any]]:
             close = float(bits[4])
         except ValueError:
             continue
-        if close <= 0:
+        if not math.isfinite(close) or close <= 0:
             continue
         rows.append({"trade_date": trade_date.isoformat(), "close": close})
     if not rows:

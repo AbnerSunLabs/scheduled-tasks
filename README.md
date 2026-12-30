@@ -169,7 +169,7 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   -f src/scheduled_tasks/models/migrations/20261229_alert_gate_and_index_dispatch.sql
 ```
 
-10. **指数收盘迁出东方财富与下线标普 500**（更新 `private.dispatch_index_level_sync()` 判停口径为 19 只，并事务内幂等出池 `513500` 及清理 `SPX.OTH` 历史数据）：
+10. **指数收盘迁出东方财富与下线标普 500**（上线顺序：先合并推送新版代码 → 确认 GitHub Actions 无在途旧版 `sync-index-levels` / `sync-etf-kline` 运行 → 依次执行下方两份幂等迁移 → 只读核对 `etf_pool` 为 19 只且 `513500` / `SPX.OTH` 均为 0 行）：
 
 ```bash
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \

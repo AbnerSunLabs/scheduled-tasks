@@ -26,13 +26,18 @@ from scheduled_tasks.db import (
 )
 from scheduled_tasks.etf.csindex_client import fetch_index_daily_bars
 from scheduled_tasks.etf.hongsehuojian_client import (
+    ADJUST_NONE as HONGSEHUOJIAN_ADJUST_NONE,
+)
+from scheduled_tasks.etf.hongsehuojian_client import (
     DEFAULT_PAGE_COUNT as HONGSEHUOJIAN_PAGE_COUNT,
 )
 from scheduled_tasks.etf.hongsehuojian_client import (
     PRICE_SOURCE as HONGSEHUOJIAN_PRICE_SOURCE,
 )
 from scheduled_tasks.etf.hongsehuojian_client import (
-    fetch_index_daily_prices,
+    fetch_kline_history,
+    parse_trade_date,
+    to_security_code,
 )
 from scheduled_tasks.etf.sina_forex_client import (
     PRICE_SOURCE as SINA_PRICE_SOURCE,
@@ -53,7 +58,7 @@ POST_CLOSE_CUTOFF = dt_time(16, 5)
 # 中证官网偶发命中未同步完成的旧缓存节点，遇到未覆盖当天收盘时短暂退避重拉（与底层共用 3 次预算）
 STALE_CSINDEX_RETRIES = 2
 STALE_CSINDEX_RETRY_BASE_SEC = 2.0
-# A 股交易日收盘后必须覆盖当天日期的后缀；港股/美股/离岸汇率休市日与收盘时区不同，不强求上海当日
+# A 股交易日收盘后必须覆盖当天日期的后缀；港股/离岸汇率休市日与收盘时区不同，不强求上海当日
 ASHARE_INDEX_SUFFIXES = frozenset({"SH", "SZ", "CSI"})
 # 红色火箭指数的收盘时区与钟点：盘中也会返回当日临时价，收盘前必须过滤掉当天。
 HONGSEHUOJIAN_INDEX_SESSIONS: dict[str, tuple[ZoneInfo, int]] = {
@@ -174,6 +179,20 @@ class _EmptyCsindexCloseError(RuntimeError):
     """中证官网 HTTP 200 但未返回可用收盘（可能命中未同步完成的缓存节点）。"""
 
 
+def _is_unclosed_trade_date(
+    trade_date: date,
+    *,
+    now: datetime,
+    zone: ZoneInfo,
+    close_hour: int,
+) -> bool:
+    local = now.astimezone(zone)
+    session_close = local.replace(hour=close_hour, minute=0, second=0, microsecond=0)
+    if local >= session_close:
+        return False
+    return trade_date >= local.date()
+
+
 def drop_unclosed_session(
     rows: list[dict[str, Any]],
     *,
@@ -182,11 +201,16 @@ def drop_unclosed_session(
     close_hour: int,
 ) -> list[dict[str, Any]]:
     """收盘时刻前，最后一根还是盘中价。时区按该指数的交易时段。"""
-    local = now.astimezone(zone)
-    session_close = local.replace(hour=close_hour, minute=0, second=0, microsecond=0)
-    if local >= session_close:
-        return rows
-    return [row for row in rows if row["trade_date"] < local.date()]
+    return [
+        row
+        for row in rows
+        if not _is_unclosed_trade_date(
+            row["trade_date"],
+            now=now,
+            zone=zone,
+            close_hour=close_hour,
+        )
+    ]
 
 
 def _valid_positive_close(raw: Any) -> float | None:
@@ -207,29 +231,40 @@ def fetch_hongsehuojian_index_closes(
     start: date,
     end: date,
     now: datetime | None = None,
+    clock_fn: Callable[[ZoneInfo], datetime] = datetime.now,
 ) -> list[dict[str, Any]]:
-    """按指数代码从红色火箭拉取收盘，按交易时段裁掉未收盘当天。"""
+    """按指数代码从红色火箭拉取收盘；在请求前固定判定时刻，且对已收盘行的无效值直接报错。"""
     session = HONGSEHUOJIAN_INDEX_SESSIONS.get(index_code)
     if session is None:
         raise RuntimeError(f"no hongsehuojian session for {index_code}")
     if end < start:
         return []
     zone, close_hour = session
+    # 请求发起前锁定判定时刻，防止 14:59:59 发起、15:00:01 返回时误把盘中快照当收盘
+    checked_at = now or clock_fn(zone)
     span = (end - start).days + 5
     max_bars = span if span <= HONGSEHUOJIAN_PAGE_COUNT else None
-    raw_rows = fetch_index_daily_prices(index_code, end=end, max_bars=max_bars)
+    security = to_security_code(index_code, kind="index")
+    raw_rows = fetch_kline_history(
+        security,
+        adjust=HONGSEHUOJIAN_ADJUST_NONE,
+        end=end,
+        max_bars=max_bars,
+    )
     rows: list[dict[str, Any]] = []
     for row in raw_rows:
-        close = _valid_positive_close(row.get("close"))
-        if close is None or not (start <= row["trade_date"] <= end):
+        td = parse_trade_date(row["tradeDate"])
+        if not (start <= td <= end):
             continue
-        rows.append({"trade_date": row["trade_date"], "close": close})
-    rows = drop_unclosed_session(
-        rows,
-        now=now or datetime.now(zone),
-        zone=zone,
-        close_hour=close_hour,
-    )
+        if _is_unclosed_trade_date(td, now=checked_at, zone=zone, close_hour=close_hour):
+            continue
+        close = _valid_positive_close(row.get("close"))
+        if close is None:
+            raise RuntimeError(
+                f"hongsehuojian returned invalid close for {index_code} on {td.isoformat()}: "
+                f"{row.get('close')!r}"
+            )
+        rows.append({"trade_date": td, "close": close})
     if not rows:
         raise RuntimeError(f"hongsehuojian returned no close for {index_code}")
     return rows
@@ -256,10 +291,14 @@ def fetch_closes(
         ]
     if source == SINA_PRICE_SOURCE:
         bars = fetch_usdcnh_daily_closes(start=start, end=end)
-        return [
-            _close_row(index_code, str(bar["trade_date"]), float(bar["close"]), SINA_PRICE_SOURCE)
+        rows = [
+            _close_row(index_code, str(bar["trade_date"]), close, SINA_PRICE_SOURCE)
             for bar in bars
+            if (close := _valid_positive_close(bar.get("close"))) is not None
         ]
+        if not rows:
+            raise RuntimeError(f"sina returned no valid close for {index_code}")
+        return rows
     if source == "csindex":
         if csindex_retry_attempts is not None:
             bars = fetch_index_daily_bars(
@@ -366,10 +405,16 @@ def sync_all_index_levels(
         )
 
     for index_code, name, category, source in INDEX_LEVEL_SPECS:
-        # 必须匹配本任务的 price_source，避免把估值任务先写的 000300.SH(hongsehuojian) 误判为已齐
+        # 必须匹配本任务的 price_source，避免把估值任务先写的 000300.SH(hongsehuojian) 误判为已齐；
+        # 非 A 股当日若已存在错源收盘行，也不得被旧运行记录屏蔽，必须重新拉取覆盖。
         already_has_today_close = existing_sources.get(index_code) == source
+        has_conflicting_today_source = (
+            index_code in existing_sources and existing_sources[index_code] != source
+        )
         already_synced_non_ashare = (
-            not is_ashare_index(index_code) and index_code in prior_success_codes
+            not is_ashare_index(index_code)
+            and not has_conflicting_today_source
+            and index_code in prior_success_codes
         )
         if should_skip_existing and (already_has_today_close or already_synced_non_ashare):
             summary.skipped_codes.append(index_code)

@@ -2,7 +2,7 @@
 -- - 14 只中证 A 股指数当天有 price_source='csindex' 的非空收盘
 -- - 2 只红色火箭 A 股指数（399006.SZ、399606.SZ）当天有 price_source='hongsehuojian' 的非空收盘
 -- - 3 只非 A 股指数（HSI.HI/HSHCI.HI=hongsehuojian、USDCNH.OTH=sina）
---   当天有匹配 price_source 的非空收盘，或同日收盘后定时运行已记入匹配来源的 success_codes
+--   当天有匹配 price_source 的非空收盘；或当日尚无错源收盘且同日收盘后定时运行已记入匹配来源的 success_codes
 -- 保留 is_last_slot 末档告警标记与既有 cron.job 时点。
 
 create or replace function private.dispatch_index_level_sync()
@@ -62,16 +62,26 @@ begin
       and m.trade_date = session_day
       and m.close is not null
       and m.price_source = spec.expected_source
-  ) or exists (
-    select 1
-    from public.sync_runs r
-    where r.job_name = 'sync_index_levels'
-      and r.status in ('success', 'partial')
-      and r.meta->>'session_date' = to_char(session_day, 'YYYY-MM-DD')
-      and coalesce((r.meta->>'require_session_date')::boolean, false) is true
-      and coalesce((r.meta->>'post_close_session')::boolean, false) is true
-      and spec.code = any(r.success_codes)
-      and r.meta->'price_sources'->>spec.code = spec.expected_source
+  ) or (
+    not exists (
+      select 1
+      from public.index_daily_metrics m_conflict
+      where m_conflict.index_code = spec.code
+        and m_conflict.trade_date = session_day
+        and m_conflict.close is not null
+        and m_conflict.price_source is distinct from spec.expected_source
+    )
+    and exists (
+      select 1
+      from public.sync_runs r
+      where r.job_name = 'sync_index_levels'
+        and r.status in ('success', 'partial')
+        and r.meta->>'session_date' = to_char(session_day, 'YYYY-MM-DD')
+        and coalesce((r.meta->>'require_session_date')::boolean, false) is true
+        and coalesce((r.meta->>'post_close_session')::boolean, false) is true
+        and spec.code = any(r.success_codes)
+        and r.meta->'price_sources'->>spec.code = spec.expected_source
+    )
   );
 
   if (

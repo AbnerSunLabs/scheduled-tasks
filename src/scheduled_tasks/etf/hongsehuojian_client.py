@@ -284,7 +284,10 @@ def fetch_kline_history(
 def _num(value: Any) -> float | None:
     if value is None or value == "" or isinstance(value, bool):
         return None
-    parsed = float(value)
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
     if not math.isfinite(parsed):
         return None
     return parsed
