@@ -24,17 +24,27 @@ from scheduled_tasks.db import (
     upsert_index_daily_metrics,
 )
 from scheduled_tasks.etf.csindex_client import fetch_index_daily_bars
-from scheduled_tasks.etf.eastmoney_hsi_client import (
-    PRICE_SOURCE as EASTMONEY_PRICE_SOURCE,
+from scheduled_tasks.etf.hongsehuojian_client import (
+    DEFAULT_PAGE_COUNT as HONGSEHUOJIAN_PAGE_COUNT,
 )
-from scheduled_tasks.etf.eastmoney_hsi_client import (
-    fetch_eastmoney_index_closes,
+from scheduled_tasks.etf.hongsehuojian_client import (
+    PRICE_SOURCE as HONGSEHUOJIAN_PRICE_SOURCE,
+)
+from scheduled_tasks.etf.hongsehuojian_client import (
+    fetch_index_daily_prices,
 )
 from scheduled_tasks.etf.sina_forex_client import (
     PRICE_SOURCE as SINA_PRICE_SOURCE,
 )
 from scheduled_tasks.etf.sina_forex_client import (
     fetch_usdcnh_daily_closes,
+)
+from scheduled_tasks.etf.tencent_index_client import (
+    PRICE_SOURCE as TENCENT_PRICE_SOURCE,
+)
+from scheduled_tasks.etf.tencent_index_client import (
+    drop_unclosed_session,
+    fetch_tencent_index_closes,
 )
 from scheduled_tasks.http_retry import is_retryable_http_error
 from scheduled_tasks.market.ashare_trading_day import shanghai_today
@@ -43,6 +53,7 @@ JOB_NAME = "sync_index_levels"
 SUMMARY_PATH = Path("artifacts/sync_index_levels_summary.json")
 DEFAULT_LOOKBACK_DAYS = 45
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+HONG_KONG = ZoneInfo("Asia/Hong_Kong")
 # A 股（15:00）与港股（16:00）均已收盘并留 5 分钟缓冲；早于此时刻启动的运行不得参与晚间跳重或判停
 POST_CLOSE_CUTOFF = dt_time(16, 5)
 # 中证官网偶发命中未同步完成的旧缓存节点，遇到未覆盖当天收盘时短暂退避重拉（与底层共用 3 次预算）
@@ -50,6 +61,13 @@ STALE_CSINDEX_RETRIES = 2
 STALE_CSINDEX_RETRY_BASE_SEC = 2.0
 # A 股交易日收盘后必须覆盖当天日期的后缀；港股/美股/离岸汇率休市日与收盘时区不同，不强求上海当日
 ASHARE_INDEX_SUFFIXES = frozenset({"SH", "SZ", "CSI"})
+# 红色火箭指数的收盘时区与钟点：盘中也会返回当日临时价，收盘前必须过滤掉当天。
+HONGSEHUOJIAN_INDEX_SESSIONS: dict[str, tuple[ZoneInfo, int]] = {
+    "HSI.HI": (HONG_KONG, 16),
+    "HSHCI.HI": (HONG_KONG, 16),
+    "399006.SZ": (SHANGHAI, 15),
+    "399606.SZ": (SHANGHAI, 15),
+}
 
 # 6 位中证样本走官网 perf。
 INDEX_LEVEL_SPECS: tuple[tuple[str, str, str, str], ...] = (
@@ -66,15 +84,15 @@ INDEX_LEVEL_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("000993.SH", "全指信息", "行业", "csindex"),
     ("399975.SZ", "证券公司", "行业", "csindex"),
     ("930955.CSI", "中证红利低波动100", "策略", "csindex"),
-    # 恒生、恒生医疗不在中证样本。标普用指数表里已有的 SPX.OTH。
-    ("HSI.HI", "恒生指数", "宽基", EASTMONEY_PRICE_SOURCE),
-    # 创业板指、创业板R 不在中证官网样本，官网返回空。深市指数走东财 secid=0.{code}。
-    ("399006.SZ", "创业板指", "宽基", EASTMONEY_PRICE_SOURCE),
-    ("399606.SZ", "创业板R", "宽基", EASTMONEY_PRICE_SOURCE),
-    ("HSHCI.HI", "恒生医疗", "行业", EASTMONEY_PRICE_SOURCE),
+    # 恒生、恒生医疗、创业板指、创业板R 不在中证官网样本，走红色火箭日 K。
+    ("HSI.HI", "恒生指数", "宽基", HONGSEHUOJIAN_PRICE_SOURCE),
+    ("399006.SZ", "创业板指", "宽基", HONGSEHUOJIAN_PRICE_SOURCE),
+    ("399606.SZ", "创业板R", "宽基", HONGSEHUOJIAN_PRICE_SOURCE),
+    ("HSHCI.HI", "恒生医疗", "行业", HONGSEHUOJIAN_PRICE_SOURCE),
     ("000300.SH", "沪深300", "宽基", "csindex"),
     ("000852.SH", "中证1000", "宽基", "csindex"),
-    ("SPX.OTH", "标普500", "宽基", EASTMONEY_PRICE_SOURCE),
+    # 标普 500 红色火箭无日 K，改走腾讯行情（us.INX），指数表代码保留 SPX.OTH。
+    ("SPX.OTH", "标普500", "宽基", TENCENT_PRICE_SOURCE),
     # indices.code 必须带交易所后缀。离岸没有沪深代码，用已有的 OTH。
     ("USDCNH.OTH", "美元兑人民币", "汇率", SINA_PRICE_SOURCE),
 )
@@ -162,6 +180,39 @@ class _EmptyCsindexCloseError(RuntimeError):
     """中证官网 HTTP 200 但未返回可用收盘（可能命中未同步完成的缓存节点）。"""
 
 
+def fetch_hongsehuojian_index_closes(
+    index_code: str,
+    *,
+    start: date,
+    end: date,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """按指数代码从红色火箭拉取收盘，按交易时段裁掉未收盘当天。"""
+    session = HONGSEHUOJIAN_INDEX_SESSIONS.get(index_code)
+    if session is None:
+        raise RuntimeError(f"no hongsehuojian session for {index_code}")
+    if end < start:
+        return []
+    zone, close_hour = session
+    span = (end - start).days + 5
+    max_bars = span if span <= HONGSEHUOJIAN_PAGE_COUNT else None
+    rows = fetch_index_daily_prices(index_code, end=end, max_bars=max_bars)
+    rows = [
+        {"trade_date": row["trade_date"], "close": float(row["close"])}
+        for row in rows
+        if row.get("close") is not None and start <= row["trade_date"] <= end
+    ]
+    rows = drop_unclosed_session(
+        rows,
+        now=now or datetime.now(zone),
+        zone=zone,
+        close_hour=close_hour,
+    )
+    if not rows:
+        raise RuntimeError(f"hongsehuojian returned no close for {index_code}")
+    return rows
+
+
 def fetch_closes(
     index_code: str,
     source: str,
@@ -170,14 +221,25 @@ def fetch_closes(
     end: date,
     csindex_retry_attempts: int | None = None,
 ) -> list[dict[str, Any]]:
-    if source == EASTMONEY_PRICE_SOURCE:
-        bars = fetch_eastmoney_index_closes(index_code, start=start, end=end)
+    if source == HONGSEHUOJIAN_PRICE_SOURCE:
+        bars = fetch_hongsehuojian_index_closes(index_code, start=start, end=end)
         return [
             _close_row(
                 index_code,
                 str(bar["trade_date"]),
                 float(bar["close"]),
-                EASTMONEY_PRICE_SOURCE,
+                HONGSEHUOJIAN_PRICE_SOURCE,
+            )
+            for bar in bars
+        ]
+    if source == TENCENT_PRICE_SOURCE:
+        bars = fetch_tencent_index_closes(index_code, start=start, end=end)
+        return [
+            _close_row(
+                index_code,
+                str(bar["trade_date"]),
+                float(bar["close"]),
+                TENCENT_PRICE_SOURCE,
             )
             for bar in bars
         ]

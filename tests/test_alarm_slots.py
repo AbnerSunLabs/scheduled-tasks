@@ -347,10 +347,7 @@ def test_every_sync_workflow_has_failure_bark_notification() -> None:
 
 
 def test_db_dispatch_migration_last_slot_cutoffs_match_deployed_alarms() -> None:
-    """数据库派发函数的 is_last_slot 阈值必须与 DEPLOYED_ALARMS 最晚档减 5 分钟一致。"""
-    migration = MIGRATIONS / "20261229_alert_gate_and_index_dispatch.sql"
-    sql = strip_sql_comments(migration.read_text(encoding="utf-8"))
-
+    """按迁移顺序合并后的现役派发函数，is_last_slot 阈值须与最晚档减 5 分钟一致。"""
     by_function: dict[str, list[int]] = {}
     for _name, (cron, function) in DEPLOYED_ALARMS.items():
         by_function.setdefault(function, []).append(shanghai_minutes(cron))
@@ -359,7 +356,13 @@ def test_db_dispatch_migration_last_slot_cutoffs_match_deployed_alarms() -> None
         r"create\s+or\s+replace\s+function\s+private\.(\w+)\s*\(\)(.*?)\$\$;",
         re.S | re.I,
     )
-    bodies = {m.group(1): m.group(2) for m in fn_pattern.finditer(sql)}
+    bodies: dict[str, str] = {}
+    for path in sorted(MIGRATIONS.glob("*.sql")):
+        sql = strip_sql_comments(path.read_text(encoding="utf-8"))
+        for match in fn_pattern.finditer(sql):
+            if match.group(1) in by_function:
+                bodies[match.group(1)] = match.group(2)
+
     assert set(bodies) == set(by_function), (
         f"迁移中的派发函数与 DEPLOYED_ALARMS 不一致：diff={set(bodies) ^ set(by_function)}"
     )

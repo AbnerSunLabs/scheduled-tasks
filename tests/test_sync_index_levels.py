@@ -1,4 +1,4 @@
-"""跟踪指数收盘落库：中证样本走官方 perf，创业板R 走东方财富日线。"""
+"""跟踪指数收盘落库：中证走官网 perf，港股/创业板走红色火箭，标普走腾讯，离岸汇率走新浪。"""
 
 from __future__ import annotations
 
@@ -10,15 +10,16 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from scheduled_tasks.etf.eastmoney_hsi_client import (
-    drop_unclosed_session,
-    fetch_eastmoney_index_closes,
-    parse_hsi_klines,
-)
 from scheduled_tasks.etf.sina_forex_client import parse_usdcnh_kline
+from scheduled_tasks.etf.tencent_index_client import (
+    drop_unclosed_session,
+    fetch_tencent_index_closes,
+    parse_tencent_klines,
+)
 from scheduled_tasks.jobs.sync_index_levels import (
     ASHARE_INDEX_CODES,
     _without_start_placeholder,
+    fetch_hongsehuojian_index_closes,
     resolve_session_date,
     sync_all_index_levels,
 )
@@ -45,60 +46,107 @@ def test_sina_kline_uses_the_close_after_low_and_high() -> None:
     ]
 
 
-def test_hsi_kline_uses_the_close_and_drops_the_open_session() -> None:
-    rows = parse_hsi_klines(
-        {"data": {"klines": ["2026-10-27,23041.32", "2026-10-28,23066.52"]}}
+def test_tencent_kline_parses_close_and_drops_unclosed_session() -> None:
+    rows = parse_tencent_klines(
+        {
+            "code": 0,
+            "msg": "",
+            "data": {
+                "us.INX": {
+                    "day": [
+                        ["2026-10-27", "7313.680", "7318.070", "7322.540", "7277.360", "100"],
+                        ["2026-10-28", "7316.930", "7378.440", "7380.310", "7301.820", "120"],
+                    ]
+                }
+            },
+        },
+        "us.INX",
     )
     assert rows == [
-        {"trade_date": date(2026, 10, 27), "close": 23041.32},
-        {"trade_date": date(2026, 10, 28), "close": 23066.52},
+        {"trade_date": date(2026, 10, 27), "close": 7318.07},
+        {"trade_date": date(2026, 10, 28), "close": 7378.44},
     ]
-    morning = datetime(2026, 10, 28, 9, 45, tzinfo=ZoneInfo("Asia/Hong_Kong"))
-    assert drop_unclosed_session(rows, now=morning) == rows[:1]
     us_morning = datetime(2026, 10, 28, 10, 0, tzinfo=ZoneInfo("America/New_York"))
-    assert drop_unclosed_session(rows, now=us_morning, zone=ZoneInfo("America/New_York")) == rows[:1]
+    ny = ZoneInfo("America/New_York")
+    assert drop_unclosed_session(rows, now=us_morning, zone=ny) == rows[:1]
+    us_closed = datetime(2026, 10, 28, 16, 0, tzinfo=ny)
+    assert drop_unclosed_session(rows, now=us_closed, zone=ny) == rows
 
 
-def test_eastmoney_secid_follows_the_index_code() -> None:
+def test_tencent_spx_url_and_error_handling() -> None:
     seen: list[str] = []
 
-    def fake_get(url: str) -> dict:
+    def fake_get(url: str) -> dict[str, Any]:
         seen.append(url)
-        return {"data": {"klines": ["2026-10-27,3404.03"]}}
+        return {
+            "code": 0,
+            "msg": "",
+            "data": {
+                "us.INX": {
+                    "day": [
+                        ["2026-10-27", "7313.680", "7318.070", "7322.540", "7277.360", "100"],
+                    ]
+                }
+            },
+        }
 
-    closed = datetime(2026, 10, 28, 18, tzinfo=ZoneInfo("Asia/Hong_Kong"))
-    fetch_eastmoney_index_closes(
-        "HSHCI.HI",
-        start=date(2026, 10, 27),
-        end=date(2026, 10, 27),
-        now=closed,
-        http_get_json=fake_get,
-    )
-    fetch_eastmoney_index_closes(
+    closed = datetime(2026, 10, 28, 18, tzinfo=ZoneInfo("America/New_York"))
+    rows = fetch_tencent_index_closes(
         "SPX.OTH",
-        start=date(2026, 10, 27),
+        start=date(2026, 10, 20),
         end=date(2026, 10, 27),
         now=closed,
         http_get_json=fake_get,
     )
-    assert "secid=124.HSHCI" in seen[0]
-    assert "secid=100.SPX" in seen[1]
-    fetch_eastmoney_index_closes(
-        "399006.SZ",
-        start=date(2026, 10, 27),
-        end=date(2026, 10, 27),
-        now=closed,
-        http_get_json=fake_get,
+    assert rows == [{"trade_date": date(2026, 10, 27), "close": 7318.07}]
+    assert "us.INX%2Cday%2C2026-10-20%2C2026-10-27%2C12%2Cqfq" in seen[0]
+
+    with pytest.raises(RuntimeError, match="tencent kline error"):
+        parse_tencent_klines({"code": 1, "msg": "bad params"}, "us.INX")
+
+
+def test_hongsehuojian_index_closes_drop_unclosed_session_by_market(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, date | None, int | None]] = []
+
+    def fake_prices(
+        index_code: str, *, end: date | None = None, max_bars: int | None = None
+    ) -> list[dict[str, Any]]:
+        calls.append((index_code, end, max_bars))
+        return [
+            {"trade_date": date(2026, 12, 29), "close": 3510.63},
+            {"trade_date": date(2026, 12, 30), "close": 3525.60},
+        ]
+
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_prices",
+        fake_prices,
     )
-    assert "secid=0.399006" in seen[2]
-    fetch_eastmoney_index_closes(
-        "399606.SZ",
-        start=date(2026, 10, 27),
-        end=date(2026, 10, 27),
-        now=closed,
-        http_get_json=fake_get,
-    )
-    assert "secid=0.399606" in seen[3]
+    # 港股 15:30 尚未收盘，必须丢弃 12-30 盘中价；16:00 收盘后保留
+    hk_intraday = datetime(2026, 12, 30, 15, 30, tzinfo=ZoneInfo("Asia/Hong_Kong"))
+    hk_closed = datetime(2026, 12, 30, 16, 0, tzinfo=ZoneInfo("Asia/Hong_Kong"))
+    assert fetch_hongsehuojian_index_closes(
+        "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_intraday
+    ) == [{"trade_date": date(2026, 12, 29), "close": 3510.63}]
+    assert len(
+        fetch_hongsehuojian_index_closes(
+            "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_closed
+        )
+    ) == 2
+
+    # A 股 14:59 未收盘丢弃当天，15:00 收盘后保留
+    sh_intraday = datetime(2026, 12, 30, 14, 59, tzinfo=ZoneInfo("Asia/Shanghai"))
+    sh_closed = datetime(2026, 12, 30, 15, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert fetch_hongsehuojian_index_closes(
+        "399006.SZ", start=date(2026, 12, 20), end=date(2026, 12, 30), now=sh_intraday
+    ) == [{"trade_date": date(2026, 12, 29), "close": 3510.63}]
+    assert len(
+        fetch_hongsehuojian_index_closes(
+            "399606.SZ", start=date(2026, 12, 20), end=date(2026, 12, 30), now=sh_closed
+        )
+    ) == 2
+    assert calls[0] == ("HSHCI.HI", date(2026, 12, 30), 15)
 
 
 def test_drops_close_stamped_on_the_request_start() -> None:
@@ -135,16 +183,25 @@ def test_sync_writes_close_only_and_keeps_valuation_null(monkeypatch: pytest.Mon
         assert end >= start
         return [{"trade_date": "2026-10-20", "close": 6.6676}]
 
-    def fake_eastmoney(index_code: str, *, start: date, end: date) -> list[dict]:
+    def fake_hongsehuojian(index_code: str, *, start: date, end: date) -> list[dict]:
         assert end >= start
-        assert index_code in {"HSI.HI", "HSHCI.HI", "SPX.OTH", "399006.SZ", "399606.SZ"}
+        assert index_code in {"HSI.HI", "HSHCI.HI", "399006.SZ", "399606.SZ"}
         return [{"trade_date": date(2026, 10, 20), "close": 23041.32}]
+
+    def fake_tencent(index_code: str, *, start: date, end: date) -> list[dict]:
+        assert end >= start
+        assert index_code == "SPX.OTH"
+        return [{"trade_date": date(2026, 10, 20), "close": 7418.97}]
 
     monkeypatch.setattr("scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_bars", fake_csi)
     monkeypatch.setattr("scheduled_tasks.jobs.sync_index_levels.fetch_usdcnh_daily_closes", fake_usdcnh)
     monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_index_levels.fetch_eastmoney_index_closes",
-        fake_eastmoney,
+        "scheduled_tasks.jobs.sync_index_levels.fetch_hongsehuojian_index_closes",
+        fake_hongsehuojian,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_tencent_index_closes",
+        fake_tencent,
     )
     monkeypatch.setattr("scheduled_tasks.jobs.sync_index_levels.ensure_index_row", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -196,7 +253,12 @@ def test_sync_writes_close_only_and_keeps_valuation_null(monkeypatch: pytest.Mon
         "SPX.OTH",
         "USDCNH.OTH",
     ]
-    assert {row["price_source"] for row in written} == {"csindex", "sina", "eastmoney"}
+    assert {row["price_source"] for row in written} == {
+        "csindex",
+        "hongsehuojian",
+        "tencent",
+        "sina",
+    }
     outside_csindex = {"USDCNH.OTH", "HSI.HI", "HSHCI.HI", "SPX.OTH", "399006.SZ", "399606.SZ"}
     assert sum(row["index_code"] not in outside_csindex for row in written) == 14
     assert all(row["pe_ttm"] is None and row["valuation_source"] is None for row in written)
@@ -215,11 +277,16 @@ def test_sync_marks_stale_ashare_index_failed_but_allows_overseas_lag(
         del start, end
         return [{"trade_date": "2026-10-19", "close": 6.6676}]
 
-    def fake_eastmoney(index_code: str, *, start: date, end: date) -> list[dict]:
+    def fake_hongsehuojian(index_code: str, *, start: date, end: date) -> list[dict]:
         del start, end
-        # 美股 SPX / 港股滞后一天属正常，A 股创业板指/创业板R 有当天收盘
+        # 港股滞后一天属正常，A 股创业板指/创业板R 有当天收盘
         td = date(2026, 10, 20) if index_code in {"399006.SZ", "399606.SZ"} else date(2026, 10, 19)
         return [{"trade_date": td, "close": 23000.0}]
+
+    def fake_tencent(index_code: str, *, start: date, end: date) -> list[dict]:
+        del index_code, start, end
+        # 美股 SPX 滞后一天属正常
+        return [{"trade_date": date(2026, 10, 19), "close": 7400.0}]
 
     monkeypatch.setattr("scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_bars", fake_csi)
     monkeypatch.setattr(
@@ -227,8 +294,12 @@ def test_sync_marks_stale_ashare_index_failed_but_allows_overseas_lag(
         fake_usdcnh,
     )
     monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_index_levels.fetch_eastmoney_index_closes",
-        fake_eastmoney,
+        "scheduled_tasks.jobs.sync_index_levels.fetch_hongsehuojian_index_closes",
+        fake_hongsehuojian,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_tencent_index_closes",
+        fake_tencent,
     )
     monkeypatch.setattr(
         "scheduled_tasks.jobs.sync_index_levels.ensure_index_row",
@@ -299,10 +370,17 @@ def test_retry_run_skips_already_synced_indices_and_refreshes_hongsehuojian_clos
         fetched.append(index_code)
         return [{"trade_date": "2026-12-28", "close": 5897.71}]
 
-    def fake_eastmoney(index_code: str, *, start: date, end: date) -> list[dict]:
+    def fake_hongsehuojian(index_code: str, *, start: date, end: date) -> list[dict]:
         del start, end
         fetched.append(index_code)
-        raise AssertionError(f"already synced eastmoney index should be skipped: {index_code}")
+        raise AssertionError(
+            f"already synced hongsehuojian index should be skipped: {index_code}"
+        )
+
+    def fake_tencent(index_code: str, *, start: date, end: date) -> list[dict]:
+        del start, end
+        fetched.append(index_code)
+        raise AssertionError(f"already synced tencent index should be skipped: {index_code}")
 
     def fake_usdcnh(*, start: date, end: date) -> list[dict]:
         del start, end
@@ -323,18 +401,22 @@ def test_retry_run_skips_already_synced_indices_and_refreshes_hongsehuojian_clos
         "000993.SH": "csindex",
         "399975.SZ": "csindex",
         "930955.CSI": "csindex",
-        "399006.SZ": "eastmoney",
-        "399606.SZ": "eastmoney",
-        "HSI.HI": "eastmoney",
-        "HSHCI.HI": "eastmoney",
+        "399006.SZ": "hongsehuojian",
+        "399606.SZ": "hongsehuojian",
+        "HSI.HI": "hongsehuojian",
+        "HSHCI.HI": "hongsehuojian",
         "000300.SH": "hongsehuojian",
     }
     prior_success = {"SPX.OTH", "USDCNH.OTH", "HSI.HI", "HSHCI.HI"}
 
     monkeypatch.setattr("scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_bars", fake_csi)
     monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_index_levels.fetch_eastmoney_index_closes",
-        fake_eastmoney,
+        "scheduled_tasks.jobs.sync_index_levels.fetch_hongsehuojian_index_closes",
+        fake_hongsehuojian,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_tencent_index_closes",
+        fake_tencent,
     )
     monkeypatch.setattr(
         "scheduled_tasks.jobs.sync_index_levels.fetch_usdcnh_daily_closes",
@@ -399,8 +481,12 @@ def test_stale_csindex_retries_and_recovers_within_same_run(
 
     monkeypatch.setattr("scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_bars", fake_csi)
     monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_index_levels.fetch_eastmoney_index_closes",
+        "scheduled_tasks.jobs.sync_index_levels.fetch_hongsehuojian_index_closes",
         lambda _code, **_k: [{"trade_date": date(2026, 12, 28), "close": 2300.0}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_tencent_index_closes",
+        lambda _code, **_k: [{"trade_date": date(2026, 12, 28), "close": 7400.0}],
     )
     monkeypatch.setattr(
         "scheduled_tasks.jobs.sync_index_levels.fetch_usdcnh_daily_closes",
@@ -470,8 +556,12 @@ def test_stale_csindex_retries_across_empty_response_and_transient_error(
 
     monkeypatch.setattr("scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_bars", fake_csi)
     monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_index_levels.fetch_eastmoney_index_closes",
+        "scheduled_tasks.jobs.sync_index_levels.fetch_hongsehuojian_index_closes",
         lambda _code, **_k: [{"trade_date": date(2026, 12, 28), "close": 2300.0}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_tencent_index_closes",
+        lambda _code, **_k: [{"trade_date": date(2026, 12, 28), "close": 7400.0}],
     )
     monkeypatch.setattr(
         "scheduled_tasks.jobs.sync_index_levels.fetch_usdcnh_daily_closes",
@@ -606,8 +696,12 @@ def test_stale_csindex_preserves_trailing_network_error_in_message(
 
     monkeypatch.setattr("scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_bars", fake_csi)
     monkeypatch.setattr(
-        "scheduled_tasks.jobs.sync_index_levels.fetch_eastmoney_index_closes",
+        "scheduled_tasks.jobs.sync_index_levels.fetch_hongsehuojian_index_closes",
         lambda _code, **_k: [{"trade_date": date(2026, 12, 28), "close": 2300.0}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_tencent_index_closes",
+        lambda _code, **_k: [{"trade_date": date(2026, 12, 28), "close": 7400.0}],
     )
     monkeypatch.setattr(
         "scheduled_tasks.jobs.sync_index_levels.fetch_usdcnh_daily_closes",
@@ -651,46 +745,48 @@ def test_stale_csindex_preserves_trailing_network_error_in_message(
 
 
 def test_latest_index_dispatch_migration_matches_all_index_level_specs() -> None:
-    """20261229 派发判停必须与 INDEX_LEVEL_SPECS 全部 20 只标的及其数据源一致。"""
+    """最新 dispatch_index_level_sync 迁移须与 INDEX_LEVEL_SPECS 20 只标的及源一致。"""
     from scheduled_tasks.jobs.sync_index_levels import INDEX_LEVEL_SPECS, is_ashare_index
 
-    migration = (
-        Path(__file__).resolve().parents[1]
-        / "src/scheduled_tasks/models/migrations/20261229_alert_gate_and_index_dispatch.sql"
+    migrations_dir = (
+        Path(__file__).resolve().parents[1] / "src/scheduled_tasks/models/migrations"
     )
-    sql = migration.read_text(encoding="utf-8")
-    fn_match = re.search(
+    fn_pattern = re.compile(
         r"create\s+or\s+replace\s+function\s+private\.dispatch_index_level_sync\(\)(.*?)\$\$;",
-        sql,
         re.S | re.I,
     )
-    assert fn_match is not None
-    body = fn_match.group(1)
+    latest_body: str | None = None
+    for path in sorted(migrations_dir.glob("*.sql")):
+        match = fn_pattern.search(path.read_text(encoding="utf-8"))
+        if match is not None:
+            latest_body = match.group(1)
+    assert latest_body is not None
+    body = latest_body
 
     csi_match = re.search(r"csindex_ashare_codes.*?array\[([^\]]+)\]", body, re.S)
-    em_match = re.search(r"eastmoney_ashare_codes.*?array\[([^\]]+)\]", body, re.S)
+    hs_match = re.search(r"hongsehuojian_ashare_codes.*?array\[([^\]]+)\]", body, re.S)
     non_match = re.search(r"non_ashare_specs.*?array\[(.*?)\];", body, re.S)
-    assert csi_match and em_match and non_match
+    assert csi_match and hs_match and non_match
 
     sql_csi = tuple(re.findall(r"'([^']+)'", csi_match.group(1)))
-    sql_em = tuple(re.findall(r"'([^']+)'", em_match.group(1)))
+    sql_hs = tuple(re.findall(r"'([^']+)'", hs_match.group(1)))
     sql_non = tuple(re.findall(r"array\['([^']+)',\s*'([^']+)'\]", non_match.group(1)))
 
     expected_csi = tuple(
         code for code, _, _, src in INDEX_LEVEL_SPECS if is_ashare_index(code) and src == "csindex"
     )
-    expected_em = tuple(
+    expected_hs = tuple(
         code
         for code, _, _, src in INDEX_LEVEL_SPECS
-        if is_ashare_index(code) and src == "eastmoney"
+        if is_ashare_index(code) and src == "hongsehuojian"
     )
     expected_non = tuple(
         (code, src) for code, _, _, src in INDEX_LEVEL_SPECS if not is_ashare_index(code)
     )
     assert sql_csi == expected_csi
-    assert sql_em == expected_em
+    assert sql_hs == expected_hs
     assert sql_non == expected_non
     assert "price_source = 'csindex'" in body
-    assert "price_source = 'eastmoney'" in body
+    assert "price_source = 'hongsehuojian'" in body
     assert "require_session_date" in body
     assert "post_close_session" in body

@@ -37,12 +37,13 @@ GitHub Actions 定时任务：将 **红色火箭（`hongsehuojian`）** ETF 日 
 
 ### 指数收盘
 
-- 中证官网 `index-perf`：中证500 `000905.SH`、中证红利 `000922.SH`、中证医疗 `399989.SZ`、全指消费 `000990.SH`、内地消费 `000942.SH`、中证传媒 `399971.SZ`、全指信息 `000993.SH`、证券公司 `399975.SZ`、中证红利低波动100 `930955.CSI`。
-- 东方财富日线：创业板R `399606.SZ`（`secid=0.399606`）。中证接口对它返回空。当天上海 15:00 前不写最后一根。
-- 新浪离岸日线 `fx_susdcnh`：美元兑人民币 `USDCNH.OTH`，收盘按 1 美元计。`indices.code` 用已有的 `OTH` 后缀。
-- 只写 `index_daily_metrics.close` 与 `price_source`（`csindex` / `eastmoney` / `sina`）；PE/PB 传空，不覆盖红色火箭已有估值。
+- 中证官网 `index-perf`（14 只）：沪深300 `000300.SH`、中证500 `000905.SH`、中证A500 `000510.SH`、中证1000 `000852.SH`、中证红利 `000922.SH`、中证红利低波动100 `930955.CSI`、中证医疗 `399989.SZ`、全指医药 `000991.SH`、全指消费 `000990.SH`、内地消费 `000942.SH`、中证细分食品饮料 `000815.SH`、中证传媒 `399971.SZ`、全指信息 `000993.SH`、证券公司 `399975.SZ`。
+- 红色火箭日 K（4 只）：恒生指数 `HSI.HI`、恒生医疗 `HSHCI.HI`（港股 16:00 前不写当天），创业板指 `399006.SZ`、创业板R `399606.SZ`（上海 15:00 前不写当天）。
+- 腾讯财经日线（1 只）：标普500 `SPX.OTH`（腾讯代码 `us.INX`，美东 16:00 前不写当天）。
+- 新浪离岸日线 `fx_susdcnh`（1 只）：美元兑人民币 `USDCNH.OTH`，收盘按 1 美元计。`indices.code` 用已有的 `OTH` 后缀。
+- 只写 `index_daily_metrics.close` 与 `price_source`（`csindex` / `hongsehuojian` / `tencent` / `sina`）；PE/PB 传空，不覆盖红色火箭已有估值。
 - 入口：`python -m scheduled_tasks.jobs.sync_index_levels`。
-- 闹钟在数据库里：工作日北京时间 19:30、20:30、21:30 叫醒 `Sync index levels`，并写上当天日期与 `is_last_slot`。14 只中证 A 股同源收盘、2 只东财 A 股同源收盘及 4 只非 A 股当日完成记录全部齐全才不再叫。定时重跑会跳过当天已有同源收盘的指数以及同日定时运行已成功的非 A 股指数，只补缺项；手点运行不填日期时全量刷新。
+- 闹钟在数据库里：工作日北京时间 19:30、20:30、21:30 叫醒 `Sync index levels`，并写上当天日期与 `is_last_slot`。14 只中证 A 股同源收盘、2 只红色火箭 A 股同源收盘及 4 只非 A 股当日完成记录全部齐全才不再叫。定时重跑会跳过当天已有同源收盘的指数以及同日定时运行已成功的非 A 股指数，只补缺项；手点运行不填日期时全量刷新。
 
 ### 指数前十大持仓
 
@@ -167,6 +168,13 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 ```bash
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   -f src/scheduled_tasks/models/migrations/20261229_alert_gate_and_index_dispatch.sql
+```
+
+10. **指数收盘迁出东方财富后的派发判停切换**（仅更新 `private.dispatch_index_level_sync()`，将 5 只原东财指数判停口径切为 4 只 `hongsehuojian` + `SPX.OTH` 走 `tencent`，幂等可重跑）：
+
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -f src/scheduled_tasks/models/migrations/20261230_switch_index_levels_off_eastmoney.sql
 ```
 
 ## 本地运行
