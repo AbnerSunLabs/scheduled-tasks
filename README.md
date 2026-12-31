@@ -178,6 +178,13 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   -f src/scheduled_tasks/models/migrations/20261230_drop_spx_513500.sql
 ```
 
+11. **新增家庭财务房贷计算器方案表**（`public.family_mortgage_plans`，每账号唯一主方案，叠加 owner 与家庭白名单 RLS，幂等可重跑）：
+
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -f src/scheduled_tasks/models/migrations/20261231_family_mortgage_plans.sql
+```
+
 ## 本地运行
 
 ```bash
