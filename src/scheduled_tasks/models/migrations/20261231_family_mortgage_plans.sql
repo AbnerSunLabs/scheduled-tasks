@@ -67,7 +67,24 @@ create policy family_mortgage_plans_delete_own
   for delete to authenticated
   using ((select auth.uid()) = user_id and public.is_family_access_allowed());
 
-revoke all on public.family_mortgage_plans from anon;
+create or replace function public.set_family_mortgage_plans_updated_at()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  new.updated_at := clock_timestamp();
+  return new;
+end;
+$$;
+
+drop trigger if exists family_mortgage_plans_set_updated_at on public.family_mortgage_plans;
+create trigger family_mortgage_plans_set_updated_at
+  before insert or update on public.family_mortgage_plans
+  for each row
+  execute function public.set_family_mortgage_plans_updated_at();
+
+revoke all on public.family_mortgage_plans from public, anon;
 grant select, insert, update, delete on public.family_mortgage_plans to authenticated;
 
 commit;
