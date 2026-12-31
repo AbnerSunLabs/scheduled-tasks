@@ -71,6 +71,18 @@ def test_sina_kline_rejects_in_window_bad_or_empty_close_but_ignores_old_noise(
         {"trade_date": "2026-12-30", "close": 7.02},
     ]
 
+    # 当日少列截断行同样必须报错，不得静默跳过
+    short_today = (
+        'var x=("2026-12-29,7.0,7.0,7.0,7.01,|'
+        '2026-12-30,7.0,7.0");'
+    )
+    with pytest.raises(RuntimeError, match="invalid close on 2026-12-30"):
+        fetch_usdcnh_daily_closes(
+            start=date(2026, 12, 20),
+            end=date(2026, 12, 30),
+            http_get_text=lambda _url: short_today,
+        )
+
     # 当日收盘字段为空时不得静默跳过并在主流程误报成功
     empty_today_close = (
         'var x=("2026-12-29,7.0,7.0,7.0,7.01,|'
@@ -261,25 +273,29 @@ def test_hongsehuojian_index_closes_fail_when_closed_bar_is_non_finite_or_bad(
             "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_closed
         )
 
-    # 短行/截断行带有 tradeDate 时不得被静默丢弃：已收盘报错、盘中丢弃
-    truncated = {
-        "code": "200",
-        "data": {
-            "columns": "tradeDate,open,high,low,close,volume",
-            "items": "20261229,3470,3480,3460,3474.43,100;20261230,3500,3520",
-        },
-    }
-    monkeypatch.setattr(
-        "scheduled_tasks.etf.hongsehuojian_client._http_get_json",
-        lambda _url: truncated,
-    )
-    with pytest.raises(RuntimeError, match="invalid close for HSHCI.HI on 2026-12-30"):
-        fetch_hongsehuojian_index_closes(
-            "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_closed
+    # 短行/截断行带有 tradeDate 时不得被静默丢弃：已收盘报错、盘中丢弃（含收盘已在但后续列缺失）
+    for items_str in (
+        "20261229,3470,3480,3460,3474.43,100;20261230,3500,3520",
+        "20261229,3470,3480,3460,3474.43,100;20261230,3500,3520,3490,3515.5",
+    ):
+        truncated = {
+            "code": "200",
+            "data": {
+                "columns": "tradeDate,open,high,low,close,volume",
+                "items": items_str,
+            },
+        }
+        monkeypatch.setattr(
+            "scheduled_tasks.etf.hongsehuojian_client._http_get_json",
+            lambda _url, _payload=truncated: _payload,
         )
-    assert fetch_hongsehuojian_index_closes(
-        "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_intraday
-    ) == [{"trade_date": date(2026, 12, 29), "close": 3474.43}]
+        with pytest.raises(RuntimeError, match="truncated kline row for HSHCI.HI on 2026-12-30"):
+            fetch_hongsehuojian_index_closes(
+                "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_closed
+            )
+        assert fetch_hongsehuojian_index_closes(
+            "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_intraday
+        ) == [{"trade_date": date(2026, 12, 29), "close": 3474.43}]
 
 
 def test_csindex_raw_boolean_and_non_finite_close_never_written_in_sync(
@@ -1247,15 +1263,20 @@ def test_hongsehuojian_num_rejects_malformed_and_whitespace_values(
                 qfq_rows=[],
             )
 
-    # 行业权重任一条出现纯空白或空串权重时必须报错，不得过滤掉该行业后替换原完整快照
-    for bad_weight in ("   ", "", None):
+    # 行业权重任一条出现纯空白/空串/None 权重或非字典项时必须报错，不得残缺替换原完整快照
+    for bad_item in (
+        {"industryName": "电子", "weight": "   ", "report": "20260331"},
+        {"industryName": "电子", "weight": "", "report": "20260331"},
+        {"industryName": "电子", "weight": None, "report": "20260331"},
+        "malformed-item",
+    ):
         payloads = {
             level: {
                 "latestDate": "20260331",
                 "resultMap": {
                     "最新": [
                         {"industryName": "医药生物", "weight": 60.0, "report": "20260331"},
-                        {"industryName": "电子", "weight": bad_weight, "report": "20260331"},
+                        bad_item,
                     ]
                 },
             }
@@ -1268,6 +1289,74 @@ def test_hongsehuojian_num_rejects_malformed_and_whitespace_values(
         )
         with pytest.raises((ValueError, RuntimeError)):
             client.fetch_index_industry_weights("399989.SZ")
+
+
+def test_etf_strict_incremental_rejects_truncated_volume_row_without_writing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """穿透真实解析与 ETF 严格增量入口：不复权在 volume 前截断时报错且不得调用写库。"""
+    from scheduled_tasks.etf.hongsehuojian_client import HongsehuojianTruncationError
+    from scheduled_tasks.jobs import sync_etf_kline_hongsehuojian as etf_job
+
+    def fake_http(url: str) -> dict[str, Any]:
+        if "adjust=1" in url:
+            # 前复权完整
+            return {
+                "code": "200",
+                "data": {
+                    "columns": "tradeDate,open,high,low,close,volume",
+                    "items": "20261230,4.0,4.1,3.9,4.05,123456",
+                },
+            }
+        # 不复权含完整 OHLC，但恰在 volume 列前截断
+        return {
+            "code": "200",
+            "data": {
+                "columns": "tradeDate,open,high,low,close,volume",
+                "items": "20261230,4.0,4.1,3.9,4.05",
+            },
+        }
+
+    upsert_calls: list[Any] = []
+    monkeypatch.setattr("scheduled_tasks.etf.hongsehuojian_client._http_get_json", fake_http)
+    monkeypatch.setattr("scheduled_tasks.etf.hongsehuojian_client.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_etf_kline_hongsehuojian.time.sleep",
+        lambda _s: None,
+    )
+    monkeypatch.setattr(etf_job, "resolve_effective_end", lambda cli_end: cli_end)
+    monkeypatch.setattr(etf_job, "get_etf_max_trade_date", lambda _c, _code: date(2026, 12, 30))
+    monkeypatch.setattr(
+        etf_job,
+        "fetch_etf_trade_dates_in_range",
+        lambda _c, _code, _s, _e: {date(2026, 12, 30)},
+    )
+    monkeypatch.setattr(
+        etf_job,
+        "upsert_etf_daily_bars",
+        lambda _c, rows: upsert_calls.append(rows) or len(rows),
+    )
+
+    class Conn:
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    summary = etf_job.SyncSummary(mode="incremental")
+    with pytest.raises(HongsehuojianTruncationError, match="truncated raw kline row"):
+        etf_job._sync_full_or_incremental_one(
+            Conn(),
+            "510300",
+            mode="incremental",
+            lookback_days=5,
+            cli_start=None,
+            cli_end=date(2026, 12, 30),
+            summary=summary,
+            require_end_date=True,
+        )
+    assert upsert_calls == []
 
 
 def test_drop_spx_513500_migration_is_transactional_and_guards_remaining_refs() -> None:

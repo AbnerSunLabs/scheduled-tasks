@@ -36,6 +36,7 @@ VALUATION_INTERVAL_10Y = "last_10_years"
 # kline adjust: 0 不复权 / 1 前复权
 ADJUST_NONE = "0"
 ADJUST_QFQ = "1"
+TRUNCATED_ROW_KEY = "_truncated"
 
 DEFAULT_PAGE_COUNT = 2000
 DEFAULT_PAGE_DELAY_SEC = 0.3
@@ -167,9 +168,12 @@ def parse_kline_items(data: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         parts = line.split(",")
         if len(parts) < len(columns):
-            row = {col: (parts[i] if i < len(parts) else "") for i, col in enumerate(columns)}
+            row: dict[str, Any] = {
+                col: (parts[i] if i < len(parts) else "") for i, col in enumerate(columns)
+            }
             if not row.get("tradeDate"):
                 continue
+            row[TRUNCATED_ROW_KEY] = True
             rows.append(row)
             continue
         rows.append(dict(zip(columns, parts[: len(columns)], strict=False)))
@@ -304,6 +308,12 @@ def build_etf_daily_rows(
     price_source: str = PRICE_SOURCE,
 ) -> list[dict[str, Any]]:
     """合并不复权与前复权日 K → etf_daily 行（volume 已为手）。"""
+    for label, source_rows in (("raw", raw_rows), ("qfq", qfq_rows)):
+        for item in source_rows:
+            if item.get(TRUNCATED_ROW_KEY):
+                raise HongsehuojianTruncationError(
+                    f"{etf_code} {item.get('tradeDate')}: truncated {label} kline row"
+                )
     qfq_by = {parse_trade_date(r["tradeDate"]): r for r in qfq_rows}
     out: list[dict[str, Any]] = []
     for raw in raw_rows:
@@ -459,6 +469,10 @@ def fetch_anchor_close_qfq(
     )
     for row in page:
         if parse_trade_date(row["tradeDate"]) == anchor:
+            if row.get(TRUNCATED_ROW_KEY):
+                raise HongsehuojianTruncationError(
+                    f"{etf_code} {anchor}: truncated qfq anchor row"
+                )
             return _num(row.get("close"))
     return None
 
@@ -477,6 +491,10 @@ def fetch_index_daily_prices(
     )
     out: list[dict[str, Any]] = []
     for row in rows:
+        if row.get(TRUNCATED_ROW_KEY):
+            raise HongsehuojianTruncationError(
+                f"{index_code} {row.get('tradeDate')}: truncated index kline row"
+            )
         close = _num(row.get("close"))
         if close is None or close <= 0:
             continue

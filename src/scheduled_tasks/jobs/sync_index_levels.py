@@ -35,6 +35,9 @@ from scheduled_tasks.etf.hongsehuojian_client import (
     PRICE_SOURCE as HONGSEHUOJIAN_PRICE_SOURCE,
 )
 from scheduled_tasks.etf.hongsehuojian_client import (
+    TRUNCATED_ROW_KEY as HONGSEHUOJIAN_TRUNCATED_ROW_KEY,
+)
+from scheduled_tasks.etf.hongsehuojian_client import (
     fetch_kline_history,
     parse_trade_date,
     to_security_code,
@@ -258,6 +261,10 @@ def fetch_hongsehuojian_index_closes(
             continue
         if _is_unclosed_trade_date(td, now=checked_at, zone=zone, close_hour=close_hour):
             continue
+        if row.get(HONGSEHUOJIAN_TRUNCATED_ROW_KEY):
+            raise RuntimeError(
+                f"hongsehuojian returned truncated kline row for {index_code} on {td.isoformat()}"
+            )
         close = _valid_positive_close(row.get("close"))
         if close is None:
             raise RuntimeError(
