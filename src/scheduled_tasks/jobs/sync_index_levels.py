@@ -397,10 +397,11 @@ def sync_all_index_levels(
     should_skip_existing = require_session_date if skip_existing is None else skip_existing
     existing_sources: dict[str, str | None] = {}
     prior_success_codes: set[str] = set()
-    if should_skip_existing:
+    if should_skip_existing or require_session_date:
         all_codes = tuple(spec[0] for spec in INDEX_LEVEL_SPECS)
-        expected_sources = {code: src for code, _, _, src in INDEX_LEVEL_SPECS}
         existing_sources = fetch_index_daily_price_sources_on_date(conn, all_codes, session_day)
+    if should_skip_existing:
+        expected_sources = {code: src for code, _, _, src in INDEX_LEVEL_SPECS}
         prior_success_codes = fetch_sync_run_success_codes_for_session(
             conn,
             JOB_NAME,

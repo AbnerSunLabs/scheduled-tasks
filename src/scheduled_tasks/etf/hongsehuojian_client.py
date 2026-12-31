@@ -167,6 +167,10 @@ def parse_kline_items(data: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         parts = line.split(",")
         if len(parts) < len(columns):
+            row = {col: (parts[i] if i < len(parts) else "") for i, col in enumerate(columns)}
+            if not row.get("tradeDate"):
+                continue
+            rows.append(row)
             continue
         rows.append(dict(zip(columns, parts[: len(columns)], strict=False)))
     return rows
@@ -282,7 +286,7 @@ def fetch_kline_history(
 
 
 def _num(value: Any) -> float | None:
-    if value is None or (isinstance(value, str) and not value.strip()):
+    if value is None or value == "":
         return None
     if isinstance(value, bool):
         raise ValueError(f"invalid boolean numeric value: {value!r}")
@@ -755,11 +759,17 @@ def fetch_index_industry_weights(
 
         for item in latest_items:
             if not isinstance(item, dict):
-                continue
+                raise RuntimeError(f"invalid industry weight item for {index_code} {sw_level}")
             name = str(item.get("industryName") or "").strip()
             weight = _num(item.get("weight"))
             report = item.get("report") or data.get("latestDate")
-            if not name or weight is None or weight <= 0:
+            if not name:
+                continue
+            if weight is None:
+                raise RuntimeError(
+                    f"missing industry weight for {index_code} {sw_level} {name}"
+                )
+            if weight <= 0:
                 continue
             # 约束 weight_pct <= 100；偶发浮点可略超则截断到 100
             if weight > 100:

@@ -42,7 +42,12 @@ def test_sina_kline_uses_the_close_after_low_and_high() -> None:
     ]
 
 
-def test_sina_kline_rejects_non_finite_closes() -> None:
+def test_sina_kline_rejects_in_window_bad_or_empty_close_but_ignores_old_noise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """新浪先按窗口裁剪再严格校验：窗外旧坏值不阻断当日；窗内空收盘/坏值须失败。"""
+    from scheduled_tasks.etf.sina_forex_client import fetch_usdcnh_daily_closes
+
     mixed = (
         'var x=("2026-12-28,7.0,7.0,7.0,7.01,|'
         '2026-12-29,7.0,7.0,7.0,NaN,|'
@@ -51,9 +56,72 @@ def test_sina_kline_rejects_non_finite_closes() -> None:
     with pytest.raises(RuntimeError, match="invalid close on 2026-12-29"):
         parse_usdcnh_kline(mixed)
 
-    all_bad = 'var x=("2026-12-29,7.0,7.0,7.0,NaN,|2026-12-30,7.0,7.0,7.0,Infinity");'
-    with pytest.raises(RuntimeError, match="invalid close on 2026-12-29"):
-        parse_usdcnh_kline(all_bad)
+    # 窗口外（2020-01-02）的历史坏值不得阻断当日窗口有效收盘
+    old_bad_payload = (
+        'var x=("2020-01-02,7.0,7.0,7.0,NaN,|'
+        '2026-12-29,7.0,7.0,7.0,7.01,|'
+        '2026-12-30,7.0,7.0,7.0,7.02,");'
+    )
+    assert fetch_usdcnh_daily_closes(
+        start=date(2026, 12, 20),
+        end=date(2026, 12, 30),
+        http_get_text=lambda _url: old_bad_payload,
+    ) == [
+        {"trade_date": "2026-12-29", "close": 7.01},
+        {"trade_date": "2026-12-30", "close": 7.02},
+    ]
+
+    # 当日收盘字段为空时不得静默跳过并在主流程误报成功
+    empty_today_close = (
+        'var x=("2026-12-29,7.0,7.0,7.0,7.01,|'
+        '2026-12-30,7.0,7.0,7.0,,");'
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.etf.sina_forex_client._http_get_text",
+        lambda _url: empty_today_close,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_bars",
+        lambda *_a, **_k: [{"trade_date": "2026-12-30", "close": 3900.0}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_hongsehuojian_index_closes",
+        lambda *_a, **_k: [{"trade_date": date(2026, 12, 30), "close": 2300.0}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_price_sources_on_date",
+        lambda *_a, **_k: {},
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_sync_run_success_codes_for_session",
+        lambda *_a, **_k: set(),
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.ensure_index_row",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.upsert_index_daily_metrics",
+        lambda _conn, rows: len(rows),
+    )
+
+    class Conn:
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    summary = sync_all_index_levels(
+        Conn(),
+        today=date(2026, 12, 30),
+        lookback_days=10,
+        require_session_date=True,
+    )
+    assert summary.status == "partial"
+    assert summary.failure_codes == ["USDCNH.OTH"]
+    assert "USDCNH.OTH" not in summary.price_sources
+    assert "invalid close on 2026-12-30" in summary.errors[0]["error"]
 
 
 def test_drop_unclosed_session_respects_market_close_hour() -> None:
@@ -192,6 +260,26 @@ def test_hongsehuojian_index_closes_fail_when_closed_bar_is_non_finite_or_bad(
         fetch_hongsehuojian_index_closes(
             "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_closed
         )
+
+    # 短行/截断行带有 tradeDate 时不得被静默丢弃：已收盘报错、盘中丢弃
+    truncated = {
+        "code": "200",
+        "data": {
+            "columns": "tradeDate,open,high,low,close,volume",
+            "items": "20261229,3470,3480,3460,3474.43,100;20261230,3500,3520",
+        },
+    }
+    monkeypatch.setattr(
+        "scheduled_tasks.etf.hongsehuojian_client._http_get_json",
+        lambda _url: truncated,
+    )
+    with pytest.raises(RuntimeError, match="invalid close for HSHCI.HI on 2026-12-30"):
+        fetch_hongsehuojian_index_closes(
+            "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_closed
+        )
+    assert fetch_hongsehuojian_index_closes(
+        "HSHCI.HI", start=date(2026, 12, 20), end=date(2026, 12, 30), now=hk_intraday
+    ) == [{"trade_date": date(2026, 12, 29), "close": 3474.43}]
 
 
 def test_csindex_raw_boolean_and_non_finite_close_never_written_in_sync(
@@ -1098,35 +1186,88 @@ def test_non_ashare_conflict_with_null_source_or_stale_refetch_fails(
     assert "HSI.HI" not in summary.price_sources
     assert "conflicting price_source=None" in summary.errors[0]["error"]
 
+    # 显式关闭跳过（skip_existing=False）时仍须识别当日来源冲突并在未覆盖时报错
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_index_daily_bars",
+        lambda *_a, **_k: [{"trade_date": "2026-12-30", "close": 3900.0}],
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_hongsehuojian_index_closes",
+        lambda code, **_k: (
+            [{"trade_date": date(2026, 12, 29), "close": 22496.09}]
+            if code == "HSI.HI"
+            else [{"trade_date": date(2026, 12, 30), "close": 3500.0}]
+        ),
+    )
+    monkeypatch.setattr(
+        "scheduled_tasks.jobs.sync_index_levels.fetch_usdcnh_daily_closes",
+        lambda **_k: [{"trade_date": "2026-12-30", "close": 7.0}],
+    )
+    summary_no_skip = sync_all_index_levels(
+        Conn(),
+        today=date(2026, 12, 30),
+        lookback_days=10,
+        require_session_date=True,
+        skip_existing=False,
+    )
+    assert summary_no_skip.status == "partial"
+    assert summary_no_skip.failure_codes == ["HSI.HI"]
+    assert "conflicting price_source=None" in summary_no_skip.errors[0]["error"]
 
-def test_hongsehuojian_num_rejects_malformed_non_empty_values_instead_of_silently_nulling() -> None:
-    """共享 _num 遇到非空坏值必须报错，防止行业权重残缺替换或 ETF 历史成交量被写 NULL。"""
+
+def test_hongsehuojian_num_rejects_malformed_and_whitespace_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """共享 _num 对非空坏值及纯空白报错，行业权重缺值时拒绝残缺替换整份快照。"""
+    from scheduled_tasks.etf import hongsehuojian_client as client
     from scheduled_tasks.etf.hongsehuojian_client import _num, build_etf_daily_rows
 
     assert _num(None) is None
     assert _num("") is None
-    assert _num("  ") is None
     assert _num("12.34") == 12.34
 
-    for bad in ("--", "NaN", "Infinity", True):
+    for bad in ("  ", "--", "NaN", "Infinity", True):
         with pytest.raises(ValueError):
             _num(bad)
 
-    with pytest.raises(ValueError):
-        build_etf_daily_rows(
-            "510300",
-            raw_rows=[
-                {
-                    "tradeDate": "2026-12-30",
-                    "open": "4.0",
-                    "high": "4.1",
-                    "low": "3.9",
-                    "close": "4.05",
-                    "volume": "--",
-                }
-            ],
-            qfq_rows=[],
+    for bad_volume in ("--", "   "):
+        with pytest.raises(ValueError):
+            build_etf_daily_rows(
+                "510300",
+                raw_rows=[
+                    {
+                        "tradeDate": "2026-12-30",
+                        "open": "4.0",
+                        "high": "4.1",
+                        "low": "3.9",
+                        "close": "4.05",
+                        "volume": bad_volume,
+                    }
+                ],
+                qfq_rows=[],
+            )
+
+    # 行业权重任一条出现纯空白或空串权重时必须报错，不得过滤掉该行业后替换原完整快照
+    for bad_weight in ("   ", "", None):
+        payloads = {
+            level: {
+                "latestDate": "20260331",
+                "resultMap": {
+                    "最新": [
+                        {"industryName": "医药生物", "weight": 60.0, "report": "20260331"},
+                        {"industryName": "电子", "weight": bad_weight, "report": "20260331"},
+                    ]
+                },
+            }
+            for level in (2, 3, 4)
+        }
+        monkeypatch.setattr(
+            client,
+            "_api_get",
+            lambda _path, params, *, base_url="", _p=payloads: _p[int(params["industryLevel"])],
         )
+        with pytest.raises((ValueError, RuntimeError)):
+            client.fetch_index_industry_weights("399989.SZ")
 
 
 def test_drop_spx_513500_migration_is_transactional_and_guards_remaining_refs() -> None:

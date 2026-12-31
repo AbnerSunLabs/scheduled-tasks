@@ -36,33 +36,52 @@ def _http_get_text(url: str, *, timeout: float = 60.0) -> str:
         return resp.read().decode("utf-8")
 
 
-def parse_usdcnh_kline(payload: str) -> list[dict[str, Any]]:
+def parse_usdcnh_kline(
+    payload: str,
+    *,
+    start: date | None = None,
+    end: date | None = None,
+) -> list[dict[str, Any]]:
     """从 JSONP 正文取出按日期排序的收盘。高低字段顺序是低、高，这里只用收盘。"""
-    start = payload.find('"')
-    end = payload.rfind('"')
-    if start < 0 or end <= start:
+    body_start = payload.find('"')
+    body_end = payload.rfind('"')
+    if body_start < 0 or body_end <= body_start:
         raise RuntimeError("sina USDCNH kline has no quoted body")
     rows: list[dict[str, Any]] = []
-    for part in payload[start + 1 : end].split("|"):
-        bits = [bit.strip() for bit in part.strip().strip(",").split(",") if bit.strip()]
-        if len(bits) < 5:
+    for part in payload[body_start + 1 : body_end].split("|"):
+        raw = part.strip()
+        if not raw:
+            continue
+        bits = [bit.strip() for bit in raw.split(",")]
+        if not bits[0]:
             continue
         try:
             trade_date = date.fromisoformat(bits[0])
         except ValueError:
             continue
+        if start is not None and trade_date < start:
+            continue
+        if end is not None and trade_date > end:
+            continue
+        close_raw = bits[4] if len(bits) >= 5 else ""
+        if not close_raw:
+            raise RuntimeError(
+                f"sina USDCNH kline invalid close on {trade_date.isoformat()}: {close_raw!r}"
+            )
         try:
-            close = float(bits[4])
+            close = float(close_raw)
         except ValueError as exc:
             raise RuntimeError(
-                f"sina USDCNH kline invalid close on {trade_date.isoformat()}: {bits[4]!r}"
+                f"sina USDCNH kline invalid close on {trade_date.isoformat()}: {close_raw!r}"
             ) from exc
         if not math.isfinite(close) or close <= 0:
             raise RuntimeError(
-                f"sina USDCNH kline invalid close on {trade_date.isoformat()}: {bits[4]!r}"
+                f"sina USDCNH kline invalid close on {trade_date.isoformat()}: {close_raw!r}"
             )
         rows.append({"trade_date": trade_date.isoformat(), "close": close})
     if not rows:
+        if start is not None or end is not None:
+            raise RuntimeError(f"sina returned no USDCNH close between {start} and {end}")
         raise RuntimeError("sina USDCNH kline parsed no closes")
     rows.sort(key=lambda row: str(row["trade_date"]))
     return rows
@@ -74,15 +93,8 @@ def fetch_usdcnh_daily_closes(
     end: date,
     http_get_text: Callable[[str], str] | None = None,
 ) -> list[dict[str, Any]]:
-    """拉取窗口内的离岸美元兑人民币收盘。新浪一次返回全历史，这里再按日期切开。"""
+    """拉取窗口内的离岸美元兑人民币收盘。新浪一次返回全历史，这里先按日期裁剪再校验。"""
     if end < start:
         return []
     getter = http_get_text or _http_get_text
-    rows = [
-        row
-        for row in parse_usdcnh_kline(getter(DEFAULT_URL))
-        if start.isoformat() <= str(row["trade_date"]) <= end.isoformat()
-    ]
-    if not rows:
-        raise RuntimeError(f"sina returned no USDCNH close between {start} and {end}")
-    return rows
+    return parse_usdcnh_kline(getter(DEFAULT_URL), start=start, end=end)
