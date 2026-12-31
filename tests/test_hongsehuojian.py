@@ -540,3 +540,175 @@ def test_upsert_index_daily_metrics_sql_shape() -> None:
     sql = cur.executemany.call_args.args[0]
     assert "index_daily_metrics" in sql
     assert "coalesce(excluded.pe_ttm" in sql
+
+
+def test_valuation_only_upstream_network_error_suppresses_early_slot_alert(
+    tmp_path: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """穿透真实红色火箭 HTTP 异常：网络抖动在前档静默，末档或手点正常告警。"""
+    import urllib.error
+
+    from scheduled_tasks.alert_gate import evaluate_alert_gate
+    from scheduled_tasks.jobs import sync_hongsehuojian_fill_validate as job
+
+    summary_path = tmp_path / "summary.json"
+    monkeypatch.setattr(job, "SUMMARY_PATH", summary_path)
+    monkeypatch.setattr("scheduled_tasks.etf.hongsehuojian_client.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            urllib.error.URLError(OSError(101, "Network is unreachable"))
+        ),
+    )
+
+    with (
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.load_settings",
+            return_value=MagicMock(database_url="postgresql://x"),
+        ),
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.connect") as connect_m,
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.create_sync_run",
+            return_value=42,
+        ),
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.finish_sync_run") as finish_m,
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.ensure_index_row"),
+    ):
+        connect_m.return_value = MagicMock()
+        exit_code = job.main(
+            [
+                "--mode=valuation-only",
+                "--etf-code=510300",
+                "--index-code=000300.SH",
+                "--end=2026-12-30",
+            ]
+        )
+
+    assert exit_code == 1
+    assert finish_m.call_args.kwargs["success_codes"] == []
+    assert finish_m.call_args.kwargs["failures"][0]["code"] == "000300.SH"
+    assert "Network is unreachable" in finish_m.call_args.kwargs["failures"][0]["error"]
+
+    early = evaluate_alert_gate(
+        job="sync_index_valuation",
+        summary_path=summary_path,
+        is_last_slot=False,
+    )
+    assert early.should_notify is False
+    assert early.reason == "non_last_alarm_slot"
+
+    last = evaluate_alert_gate(
+        job="sync_index_valuation",
+        summary_path=summary_path,
+        is_last_slot=True,
+    )
+    assert last.should_notify is True
+    assert last.reason == "last_slot_or_manual"
+
+
+def test_valuation_only_db_or_ssl_error_remains_fatal_on_early_slot(
+    tmp_path: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """数据库异常、证书校验失败或收尾写库失败仍标 fatal，前档立即告警。"""
+    import ssl
+    import urllib.error
+
+    from scheduled_tasks.alert_gate import evaluate_alert_gate
+    from scheduled_tasks.etf.hongsehuojian_client import HongsehuojianUpstreamError
+    from scheduled_tasks.jobs import sync_hongsehuojian_fill_validate as job
+
+    monkeypatch.setattr("scheduled_tasks.etf.hongsehuojian_client.time.sleep", lambda _s: None)
+
+    # 1. 非上游 DB 异常
+    summary_db = tmp_path / "summary_db.json"
+    monkeypatch.setattr(job, "SUMMARY_PATH", summary_db)
+    with (
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.load_settings",
+            return_value=MagicMock(database_url="postgresql://x"),
+        ),
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.connect") as connect_m,
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.create_sync_run",
+            return_value=1,
+        ),
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.finish_sync_run"),
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.ensure_index_row"),
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.refresh_index_daily_metrics",
+            side_effect=RuntimeError("db connection lost"),
+        ),
+    ):
+        connect_m.return_value = MagicMock()
+        with pytest.raises(RuntimeError, match="db connection lost"):
+            job.run(mode="valuation-only", etf_code="510300", index_code="000300.SH")
+    d_db = evaluate_alert_gate(
+        job="sync_index_valuation", summary_path=summary_db, is_last_slot=False
+    )
+    assert d_db.should_notify is True
+    assert d_db.reason == "fatal_job_error"
+
+    # 2. SSL 证书校验失败不按瞬时上游静默
+    summary_ssl = tmp_path / "summary_ssl.json"
+    monkeypatch.setattr(job, "SUMMARY_PATH", summary_ssl)
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            urllib.error.URLError(ssl.SSLCertVerificationError(1, "cert expired"))
+        ),
+    )
+    with (
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.load_settings",
+            return_value=MagicMock(database_url="postgresql://x"),
+        ),
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.connect") as connect_m,
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.create_sync_run",
+            return_value=2,
+        ),
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.finish_sync_run"),
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.ensure_index_row"),
+    ):
+        connect_m.return_value = MagicMock()
+        with pytest.raises(RuntimeError, match="hongsehuojian SSL error"):
+            job.run(mode="valuation-only", etf_code="510300", index_code="000300.SH")
+    d_ssl = evaluate_alert_gate(
+        job="sync_index_valuation", summary_path=summary_ssl, is_last_slot=False
+    )
+    assert d_ssl.should_notify is True
+    assert d_ssl.reason == "fatal_job_error"
+
+    # 3. 上游失败但收尾写 sync_runs 时数据库断连 → 升级为 fatal 立即告警
+    summary_finish = tmp_path / "summary_finish.json"
+    monkeypatch.setattr(job, "SUMMARY_PATH", summary_finish)
+    with (
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.load_settings",
+            return_value=MagicMock(database_url="postgresql://x"),
+        ),
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.connect") as connect_m,
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.create_sync_run",
+            return_value=3,
+        ),
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.finish_sync_run",
+            side_effect=RuntimeError("db write failed"),
+        ),
+        patch("scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.ensure_index_row"),
+        patch(
+            "scheduled_tasks.jobs.sync_hongsehuojian_fill_validate.refresh_index_daily_metrics",
+            side_effect=HongsehuojianUpstreamError("hongsehuojian network error: dns fail"),
+        ),
+    ):
+        connect_m.return_value = MagicMock()
+        with pytest.raises(RuntimeError, match="db write failed"):
+            job.run(mode="valuation-only", etf_code="510300", index_code="000300.SH")
+    d_finish = evaluate_alert_gate(
+        job="sync_index_valuation", summary_path=summary_finish, is_last_slot=False
+    )
+    assert d_finish.should_notify is True
+    assert d_finish.reason == "fatal_job_error"

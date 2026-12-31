@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import ssl
@@ -44,7 +45,11 @@ DEFAULT_HTTP_TIMEOUT_SEC = 15.0
 USER_AGENT = "scheduled-tasks-hongsehuojian/1.0"
 
 
-class HongsehuojianTruncationError(RuntimeError):
+class HongsehuojianUpstreamError(RuntimeError):
+    """红色火箭上游网络、HTTP 或接口响应异常（非程序崩溃，可按常规拉取失败走末档告警闸门）。"""
+
+
+class HongsehuojianTruncationError(HongsehuojianUpstreamError):
     """红色火箭返回缺日或复权列不完整（疑似静默截断）。"""
 
 
@@ -123,11 +128,19 @@ def _http_get_json(url: str, *, timeout: float = DEFAULT_HTTP_TIMEOUT_SEC) -> di
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"hongsehuojian HTTP {exc.code}: {body}") from exc
+        raise HongsehuojianUpstreamError(f"hongsehuojian HTTP {exc.code}: {body}") from exc
+    except ssl.SSLCertVerificationError as exc:
+        raise RuntimeError(f"hongsehuojian SSL error: {exc}") from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"hongsehuojian network error: {exc}") from exc
+        if isinstance(exc.reason, ssl.SSLCertVerificationError):
+            raise RuntimeError(f"hongsehuojian SSL error: {exc}") from exc
+        raise HongsehuojianUpstreamError(f"hongsehuojian network error: {exc}") from exc
+    except (TimeoutError, ConnectionError, ssl.SSLError, http.client.HTTPException) as exc:
+        raise HongsehuojianUpstreamError(f"hongsehuojian network error: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise HongsehuojianUpstreamError(f"hongsehuojian invalid JSON: {exc}") from exc
     if not isinstance(payload, dict):
-        raise RuntimeError("hongsehuojian response is not a JSON object")
+        raise HongsehuojianUpstreamError("hongsehuojian response is not a JSON object")
     return payload
 
 
@@ -142,12 +155,16 @@ def _api_get(
     payload = retry_call(lambda: _http_get_json(url))
     code = str(payload.get("code", ""))
     if code and code != "200":
-        raise RuntimeError(f"hongsehuojian API error code={code} msg={payload.get('msg')}")
+        raise HongsehuojianUpstreamError(
+            f"hongsehuojian API error code={code} msg={payload.get('msg')}"
+        )
     data = payload.get("data")
     if data is None:
-        raise RuntimeError(f"hongsehuojian empty data for {path}")
+        raise HongsehuojianUpstreamError(f"hongsehuojian empty data for {path}")
     if not isinstance(data, dict):
-        raise RuntimeError(f"hongsehuojian unexpected data type for {path}: {type(data)}")
+        raise HongsehuojianUpstreamError(
+            f"hongsehuojian unexpected data type for {path}: {type(data)}"
+        )
     return data
 
 

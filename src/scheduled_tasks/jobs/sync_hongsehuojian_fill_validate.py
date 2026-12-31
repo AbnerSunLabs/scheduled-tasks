@@ -37,6 +37,7 @@ from scheduled_tasks.db import (
 from scheduled_tasks.etf.hongsehuojian_client import (
     VALUATION_INTERVAL_MAX,
     VALUATION_INTERVAL_RECENT,
+    HongsehuojianUpstreamError,
     fetch_etf_daily_bundle,
     fetch_index_daily_metrics_bundle,
     fetch_index_industry_weights,
@@ -530,6 +531,35 @@ def run(
                 failures=[],
                 meta=summary.to_dict(),
             )
+    except HongsehuojianUpstreamError as exc:
+        # 上游网络抖动/接口异常归类为常规标的拉取失败，让前档定时任务按 alert_gate 静默等末档兜底
+        summary.failure_count = 1
+        summary.status = "failed"
+        try:
+            conn.rollback()
+            summary.error_summary.append({"code": error_code, "error": str(exc)})
+            if run_id is not None:
+                finish_sync_run(
+                    conn,
+                    run_id,
+                    success_codes=[],
+                    failures=[{"code": error_code, "error": str(exc)}],
+                    meta=summary.to_dict(),
+                )
+        except Exception as db_exc:  # noqa: BLE001
+            summary.error_summary.append(
+                {
+                    "error": f"{exc}; db cleanup failed: {db_exc}",
+                    "traceback": traceback.format_exc()[-2000:],
+                    "fatal": True,
+                }
+            )
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        return summary
     except Exception as exc:  # noqa: BLE001
         conn.rollback()
         summary.failure_count = 1
@@ -606,6 +636,8 @@ def main(argv: list[str] | None = None) -> int:
         f"metric_rows={summary.index_metric_rows} "
         f"industry_rows={summary.industry_weight_rows} as_of={summary.industry_weight_as_of}"
     )
+    if summary.error_summary:
+        print(f"{JOB_NAME} errors={summary.error_summary}")
     return 0 if summary.status == "success" else 1
 
 
