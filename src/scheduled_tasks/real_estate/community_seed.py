@@ -1,4 +1,4 @@
-"""重点小区二手房成交初始种子数据（来自个人提供的 5 张西安房小团截图，共 135 条）。"""
+"""重点小区二手房成交与租赁成交种子数据（含房小团截图 135 条、软西 2026-12 成交 13 条及租赁 4 条）。"""
 
 from __future__ import annotations
 
@@ -19,6 +19,23 @@ class CommunityDealRow:
     unit_price_approx: bool
     layout: str
     source: str = "西安房小团"
+
+
+@dataclass(frozen=True)
+class CommunityRentalRow:
+    """小区住宅租赁成交明细记录。"""
+
+    deal_date: date
+    ym: str
+    community_name: str
+    listing_id: str
+    area_sqm: float
+    list_rent_yuan: int | None
+    deal_rent_yuan: int
+    layout: str
+    floor_info: str
+    orientation: str
+    source: str = "链家/贝壳租赁"
 
 
 RAW_COMMUNITY_DEALS: tuple[dict, ...] = (
@@ -157,14 +174,87 @@ RAW_COMMUNITY_DEALS: tuple[dict, ...] = (
     {"name": "中国铁建西派樘樾", "date": "2025-07-13", "area": 189, "total": 340, "note": "4室2厅", "unitWan": 1.79, "discount": 55.5},
     {"name": "中国铁建西派樘樾", "date": "2025-07-04", "area": 190, "total": 359, "note": "4室2厅", "unitWan": 1.89, "discount": 56},
     {"name": "中国铁建西派樘樾", "date": "2025-03-16", "area": 171, "total": 361, "note": "4室2厅", "unitWan": 2.1, "discount": 34},
+    # 软西 2026-12 月度成交档案（截图无具体成交日，统一记月末 2026-12-31；单价为精确元/㎡）
+    {"name": "苏宁云著", "date": "2026-12-31", "area": 108, "total": 172, "note": "", "unitYuan": 15917, "source": "软西成交档案"},
+    {"name": "苏宁云著", "date": "2026-12-31", "area": 108, "total": 173.6, "note": "", "unitYuan": 16074, "source": "软西成交档案"},
+    {"name": "苏宁云著", "date": "2026-12-31", "area": 129, "total": 190, "note": "", "unitYuan": 14721, "source": "软西成交档案"},
+    {"name": "云水天境", "date": "2026-12-31", "area": 139, "total": 214, "note": "", "unitYuan": 15342, "source": "软西成交档案"},
+    {"name": "云水天境", "date": "2026-12-31", "area": 143, "total": 220.2, "note": "", "unitYuan": 15361, "source": "软西成交档案"},
+    {"name": "云水天境", "date": "2026-12-31", "area": 143, "total": 220.8, "note": "", "unitYuan": 15402, "source": "软西成交档案"},
+    {"name": "天谷时代", "date": "2026-12-31", "area": 118, "total": 223.8, "note": "", "unitYuan": 18956, "source": "软西成交档案"},
+    {"name": "天谷时代", "date": "2026-12-31", "area": 118, "total": 211.5, "note": "", "unitYuan": 18013, "source": "软西成交档案"},
+    {"name": "保利云谷天汇", "date": "2026-12-31", "area": 125, "total": 213, "note": "", "unitYuan": 17040, "source": "软西成交档案"},
+    {"name": "保利云谷天汇", "date": "2026-12-31", "area": 125, "total": 218, "note": "", "unitYuan": 17360, "source": "软西成交档案"},
+    {"name": "山海境", "date": "2026-12-31", "area": 133, "total": 192, "note": "", "unitYuan": 14366, "source": "软西成交档案"},
+    {"name": "山海境", "date": "2026-12-31", "area": 110, "total": 171, "note": "", "unitYuan": 15430, "source": "软西成交档案"},
+    {"name": "保利天汇", "date": "2026-12-31", "area": 142, "total": 206, "note": "", "unitYuan": 14496, "source": "软西成交档案"},
+)
+
+
+RAW_COMMUNITY_RENTALS: tuple[dict, ...] = (
+    # 中海天谷时代 2026-12 租赁成交（截图无具体成交日，统一记月末 2026-12-31）
+    {
+        "name": "中海天谷时代",
+        "date": "2026-12-31",
+        "listingId": "101141114132",
+        "area": 133,
+        "listRent": 4200,
+        "dealRent": 3600,
+        "layout": "3室2厅1厨2卫",
+        "floor": "中/26",
+        "orientation": "南/北",
+        "source": "链家/贝壳租赁",
+    },
+    {
+        "name": "中海天谷时代",
+        "date": "2026-12-31",
+        "listingId": "101141125484",
+        "area": 133.84,
+        "listRent": 3800,
+        "dealRent": 3800,
+        "layout": "3室2厅1厨2卫",
+        "floor": "中/22",
+        "orientation": "南/北",
+        "source": "链家/贝壳租赁",
+    },
+    {
+        "name": "中海天谷时代",
+        "date": "2026-12-31",
+        "listingId": "101138705312",
+        "area": 118,
+        "listRent": 3200,
+        "dealRent": 2800,
+        "layout": "2室2厅1厨2卫",
+        "floor": "低/26",
+        "orientation": "南",
+        "source": "链家/贝壳租赁",
+    },
+    {
+        "name": "中海天谷时代",
+        "date": "2026-12-31",
+        "listingId": "101140453258",
+        "area": 128,
+        "listRent": 2950,
+        "dealRent": 2700,
+        "layout": "3室2厅1厨1卫",
+        "floor": "高/17",
+        "orientation": "南",
+        "source": "链家/贝壳租赁",
+    },
 )
 
 
 def load_seed_community_deals() -> list[CommunityDealRow]:
-    """返回经过类型转换的 135 条初始小区成交记录。"""
+    """返回经过类型转换的 148 条小区二手房成交记录。"""
     rows: list[CommunityDealRow] = []
     for item in RAW_COMMUNITY_DEALS:
         dt_str = str(item["date"])
+        has_exact_unit = "unitYuan" in item
+        unit_price_yuan = (
+            int(item["unitYuan"])
+            if has_exact_unit
+            else round(float(item["unitWan"]) * 10000)
+        )
         rows.append(
             CommunityDealRow(
                 deal_date=date.fromisoformat(dt_str),
@@ -172,9 +262,34 @@ def load_seed_community_deals() -> list[CommunityDealRow]:
                 community_name=str(item["name"]),
                 area_sqm=float(item["area"]),
                 total_price_wan=float(item["total"]),
-                unit_price_yuan=round(float(item["unitWan"]) * 10000),
-                unit_price_approx=True,
+                unit_price_yuan=unit_price_yuan,
+                unit_price_approx=not has_exact_unit,
                 layout=str(item.get("note") or ""),
+                source=str(item.get("source") or "西安房小团"),
+            )
+        )
+    return rows
+
+
+def load_seed_community_rentals() -> list[CommunityRentalRow]:
+    """返回经过类型转换的小区租赁成交记录。"""
+    rows: list[CommunityRentalRow] = []
+    for item in RAW_COMMUNITY_RENTALS:
+        dt_str = str(item["date"])
+        list_rent = item.get("listRent")
+        rows.append(
+            CommunityRentalRow(
+                deal_date=date.fromisoformat(dt_str),
+                ym=dt_str[:7],
+                community_name=str(item["name"]),
+                listing_id=str(item.get("listingId") or ""),
+                area_sqm=float(item["area"]),
+                list_rent_yuan=int(list_rent) if list_rent is not None else None,
+                deal_rent_yuan=int(item["dealRent"]),
+                layout=str(item.get("layout") or ""),
+                floor_info=str(item.get("floor") or ""),
+                orientation=str(item.get("orientation") or ""),
+                source=str(item.get("source") or "链家/贝壳租赁"),
             )
         )
     return rows

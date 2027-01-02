@@ -15,11 +15,15 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from scheduled_tasks import db
-from scheduled_tasks.real_estate.community_seed import load_seed_community_deals
+from scheduled_tasks.real_estate.community_seed import (
+    load_seed_community_deals,
+    load_seed_community_rentals,
+)
 from scheduled_tasks.real_estate.lpr_client import fetch_lpr_history
 from scheduled_tasks.real_estate.nbs_70city import fetch_nbs_70city_history
 from scheduled_tasks.real_estate.repository import (
     upsert_community_deals,
+    upsert_community_rentals,
     upsert_lpr_monthly,
     upsert_nbs_70city,
     upsert_xian_land_deals,
@@ -115,7 +119,7 @@ def run_sync(*, database_url: str, mode: str = "incremental", seed_community: bo
                 failures.append({"code": "xian_land", "error": str(exc)})
                 logger.exception("xian_land failed")
 
-            # 5. 可选：幂等导入 135 条小区成交种子数据
+            # 5. 可选：幂等导入小区二手房成交与租赁成交种子数据
             if seed_community:
                 try:
                     seed_rows = load_seed_community_deals()
@@ -126,6 +130,16 @@ def run_sync(*, database_url: str, mode: str = "incremental", seed_community: bo
                     conn.rollback()
                     failures.append({"code": "community_seed", "error": str(exc)})
                     logger.exception("community_seed failed")
+
+                try:
+                    rental_rows = load_seed_community_rentals()
+                    rental_count = upsert_community_rentals(conn, rental_rows)
+                    meta["counts"]["community_rentals_seed"] = rental_count
+                    logger.info("community_rentals_seed synced: %d rows", rental_count)
+                except Exception as exc:
+                    conn.rollback()
+                    failures.append({"code": "community_rentals_seed", "error": str(exc)})
+                    logger.exception("community_rentals_seed failed")
 
             db.finish_sync_run(conn, run_id, success_sources, failures, meta=meta)
     except Exception as exc:
@@ -158,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description="同步西安楼市官方数据到 Supabase")
     parser.add_argument("--mode", choices=("incremental", "full"), default="incremental")
-    parser.add_argument("--seed-community", action="store_true", help="同时幂等导入 135 条小区成交种子数据")
+    parser.add_argument("--seed-community", action="store_true", help="同时幂等导入小区二手房成交与租赁种子数据")
     parser.add_argument("--session-date", default=os.environ.get("SESSION_DATE", ""))
     args = parser.parse_args(argv)
 

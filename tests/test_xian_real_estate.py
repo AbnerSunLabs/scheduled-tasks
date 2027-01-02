@@ -6,7 +6,10 @@ from datetime import date
 
 import pytest
 
-from scheduled_tasks.real_estate.community_seed import load_seed_community_deals
+from scheduled_tasks.real_estate.community_seed import (
+    load_seed_community_deals,
+    load_seed_community_rentals,
+)
 from scheduled_tasks.real_estate.http_utils import validate_official_url
 from scheduled_tasks.real_estate.lpr_client import parse_lpr_records
 from scheduled_tasks.real_estate.nbs_70city import infer_base_year, parse_nbs_70city_html
@@ -150,21 +153,37 @@ def test_xian_land_parsers_and_district_classification():
 
 def test_community_seed_count_and_integrity():
     rows = load_seed_community_deals()
-    assert len(rows) == 135
+    assert len(rows) == 148
     names = {r.community_name for r in rows}
-    assert names == {"中海学仕里", "保利天汇", "保利云谷天汇", "天谷时代", "中国铁建西派樘樾"}
+    assert names == {
+        "中海学仕里",
+        "保利天汇",
+        "保利云谷天汇",
+        "天谷时代",
+        "中国铁建西派樘樾",
+        "苏宁云著",
+        "云水天境",
+        "山海境",
+    }
     assert all(r.area_sqm > 0 and r.total_price_wan > 0 and r.unit_price_yuan > 0 for r in rows)
 
     by_name: dict[str, int] = {}
     for row in rows:
         by_name[row.community_name] = by_name.get(row.community_name, 0) + 1
     assert by_name == {
-        "天谷时代": 28,
+        "天谷时代": 30,
         "中海学仕里": 66,
-        "保利天汇": 26,
-        "保利云谷天汇": 11,
+        "保利天汇": 27,
+        "保利云谷天汇": 13,
         "中国铁建西派樘樾": 4,
+        "苏宁云著": 3,
+        "云水天境": 3,
+        "山海境": 2,
     }
+
+    dec_rows = [r for r in rows if r.ym == "2026-12"]
+    assert len(dec_rows) == 13
+    assert all(r.deal_date == date(2026, 12, 31) and not r.unit_price_approx for r in dec_rows)
 
     unique_keys = {
         (r.source, r.community_name, r.deal_date, r.area_sqm, r.total_price_wan, r.layout)
@@ -181,6 +200,21 @@ def test_community_seed_count_and_integrity():
         "2025-Q1", "2025-Q2", "2025-Q3", "2025-Q4",
         "2026-Q1", "2026-Q2", "2026-Q3", "2026-Q4",
     }
+
+
+def test_community_rental_seed_integrity():
+    rows = load_seed_community_rentals()
+    assert len(rows) == 4
+    assert all(r.community_name == "中海天谷时代" for r in rows)
+    assert all(r.deal_date == date(2026, 12, 31) and r.ym == "2026-12" for r in rows)
+    assert all(r.area_sqm > 0 and r.deal_rent_yuan > 0 for r in rows)
+    assert all(r.list_rent_yuan is None or r.list_rent_yuan >= r.deal_rent_yuan for r in rows)
+
+    unique_keys = {
+        (r.source, r.community_name, r.deal_date, r.listing_id, r.area_sqm, r.deal_rent_yuan, r.floor_info)
+        for r in rows
+    }
+    assert len(unique_keys) == len(rows)
 
 
 def test_validate_official_url_blocks_ssrf_and_userinfo():

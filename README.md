@@ -69,8 +69,8 @@ GitHub Actions 定时任务：将 **红色火箭（`hongsehuojian`）** ETF 日 
 
 ### 西安楼市数据同步
 
-- 同步 4 个官方数据源至 Supabase 只读表（仅 `authenticated` 可读）：国家统计局 70 城二手住宅价格指数（`real_estate_nbs_70city`）、西安住建局二手住宅网签月报（`real_estate_xian_zjj_monthly`）、中国货币网 LPR 月度报价（`real_estate_lpr_monthly`）、西安市公共资源交易中心住宅用地成交（`real_estate_xian_land_deals`），另维护房小团小区成交表（`real_estate_community_deals`）。
-- 入口：`python -m scheduled_tasks.jobs.sync_xian_real_estate --mode incremental|full`。
+- 同步 4 个官方数据源至 Supabase 只读表（`anon` 与 `authenticated` 均只读）：国家统计局 70 城二手住宅价格指数（`real_estate_nbs_70city`）、西安住建局二手住宅网签月报（`real_estate_xian_zjj_monthly`）、中国货币网 LPR 月度报价（`real_estate_lpr_monthly`）、西安市公共资源交易中心住宅用地成交（`real_estate_xian_land_deals`）；另维护仅 `authenticated` 可读的重点小区成交表（`real_estate_community_deals`）与小区租赁表（`real_estate_community_rentals`）。
+- 入口：`python -m scheduled_tasks.jobs.sync_xian_real_estate --mode incremental|full [--seed-community]`。
 - 闹钟：周日北京 10:00 / 11:00（与 ETF 复权巡检同槽位，无写冲突，不挂 A 股交易日闸门），当天已存在成功记录时跳过 11:00 重试档。
 
 ### 共享 RLS（历史 cockpit migration）

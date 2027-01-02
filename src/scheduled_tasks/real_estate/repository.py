@@ -1,4 +1,4 @@
-"""西安楼市 5 张表的幂等 UPSERT 持久化辅助函数。"""
+"""西安楼市 6 张表的幂等 UPSERT 持久化辅助函数。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Any
 
 from psycopg import Connection
 
-from scheduled_tasks.real_estate.community_seed import CommunityDealRow
+from scheduled_tasks.real_estate.community_seed import CommunityDealRow, CommunityRentalRow
 from scheduled_tasks.real_estate.lpr_client import LprMonthlyRow
 from scheduled_tasks.real_estate.nbs_70city import Nbs70CityRow
 from scheduled_tasks.real_estate.xian_land import XianLandDealRow
@@ -149,6 +149,37 @@ def upsert_community_deals(conn: Connection[dict[str, Any]], rows: Sequence[Comm
         (
             r.deal_date, r.ym, r.community_name, r.area_sqm, r.total_price_wan,
             r.unit_price_yuan, r.unit_price_approx, r.layout, r.source,
+        )
+        for r in rows
+    ]
+    with conn.cursor() as cur:
+        cur.executemany(sql, params)
+    conn.commit()
+    return len(rows)
+
+
+def upsert_community_rentals(conn: Connection[dict[str, Any]], rows: Sequence[CommunityRentalRow]) -> int:
+    """幂等写入小区住宅租赁成交记录。"""
+    if not rows:
+        return 0
+    sql = """
+        insert into public.real_estate_community_rentals (
+            deal_date, ym, community_name, listing_id, area_sqm,
+            list_rent_yuan, deal_rent_yuan, layout, floor_info, orientation, source, updated_at
+        )
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+        on conflict (source, community_name, deal_date, listing_id, area_sqm, deal_rent_yuan, floor_info)
+        do update set
+            ym = excluded.ym,
+            list_rent_yuan = excluded.list_rent_yuan,
+            layout = excluded.layout,
+            orientation = excluded.orientation,
+            updated_at = now()
+    """
+    params = [
+        (
+            r.deal_date, r.ym, r.community_name, r.listing_id, r.area_sqm,
+            r.list_rent_yuan, r.deal_rent_yuan, r.layout, r.floor_info, r.orientation, r.source,
         )
         for r in rows
     ]
