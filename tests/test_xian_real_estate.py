@@ -153,7 +153,7 @@ def test_xian_land_parsers_and_district_classification():
 
 def test_community_seed_count_and_integrity():
     rows = load_seed_community_deals()
-    assert len(rows) == 148
+    assert len(rows) == 341
     names = {r.community_name for r in rows}
     assert names == {
         "中海学仕里",
@@ -176,8 +176,8 @@ def test_community_seed_count_and_integrity():
         "保利天汇": 27,
         "保利云谷天汇": 13,
         "中国铁建西派樘樾": 4,
-        "苏宁云著": 3,
-        "云水天境": 3,
+        "苏宁云著": 133,
+        "云水天境": 66,
         "山海境": 2,
     }
 
